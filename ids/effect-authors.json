@@ -41,12 +41,31 @@
       "url": "https://github.com/Leemuzhko"
     },
     {
+      "nickname": "joolsa",
+      "low16": "0x6100-0x61ff",
+      "prefix": "JA",
+      "status": "assigned",
+      "url": "https://github.com/jools-reverb"
+    },
+    {
+      "low16": "0x6200-0x62ff",
+      "status": "reserved",
+      "note": "Reserved. Do not pick ids from it."
+    },
+    {
       "nickname": "matheusbrasil",
       "name": "Matheus Brasil",
       "low16": "0xa000-0xa03f",
       "prefix": "MB",
       "status": "assigned",
       "url": "https://github.com/matheusbrasil/fet1176"
+    },
+    {
+      "nickname": "daneguitarist",
+      "low16": "0xa040-0xa07f",
+      "prefix": "GH",
+      "status": "assigned",
+      "url": "https://github.com/daneguitarist"
     }
   ]
 }
