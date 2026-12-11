@@ -44,15 +44,22 @@ No stock effect file is needed, and none ships here.
                              // The first 2 are a namespace prefix: XX for
                              // playground builds, or your registered author
                              // prefix (id-scheme.md). The build enforces it.
-  "id": "07001040",          // your effect ID, see effect-ids.md
+  "id": "07001040",          // a free playground id of your own (the gain
+                             // example uses 07001000). See effect-ids.md
   "author": "your_nickname", // your row in ids/effect-authors.json. Leave
                              // this line out until you have one: a
                              // playground build with an XX filename does
                              // not need it.
+  "model": "ms-70cdr+",      // the pedal model the file is for: ms-70cdr+
+                             // (the default), ms-50g+, ms-60b+ or ms-80ir+. See
+                             // "Building for a pedal model" below. An
+                             // optional "target": "0x0200" line is
+                             // explained there too.
   "version": "1.00",
   "display": "MY EFFECT",    // the text drawn on the icon. The name field is
                              // NOT what the pedal shows you.
-  "badge": "MY",             // icon corner badge
+  "badge": "MY",             // icon corner badge. To draw the icon yourself
+                             // instead, see "A custom icon" below.
   "description": "...",      // container text, and the app display
   "kernel": "myeffect.c",
   "state_bytes": 16,         // per-instance state, zeroed at init. 0 to 188.
@@ -84,6 +91,115 @@ prefix for effects you release. The build refuses a filename that does not
 match its author and id, so a copied example fails loudly instead of
 colliding silently with someone else's effect on the pedal.
 
+The id itself has to be a DIY id. The build accepts a playground id (low16
+`0x1000`-`0x13ff`, with an `XX` filename or your own prefix) and an id in an
+author range (`0x2000` and up, with that author's prefix). It refuses the
+reserved range `0x1400`-`0x1fff` and anything below the playground, where
+the stock effects live (apart from the old page `07000f07`-`07000fff`,
+which it still takes as playground ids). A manifest without an `author` line is a playground
+build: its id must be a playground id and its filename must start with
+`XX`.
+
+### Building for a pedal model
+
+The `model` line decides two things in the file's header: the target word
+the pedal models read, and the category name for the effect's group. The
+MS-70CDR+ and the MS-50G+ share both, so the default build serves those two
+pedals in every group. No stock MS-70CDR+ effect uses DRIVE (`03`) or
+PREAMP (`04`), but the pedal takes an effect in either group and shows a
+new column for it in its effect browser. One file can serve
+several pedals only when its group byte and group name mean the same on
+each of them: before any upload the installer checks both against the
+connected pedal, as well as the target bit, and refuses a file whose group
+the pedal numbers differently (see "Installing on an untested model" in
+[SAFETY.md](../SAFETY.md)). The MS-80IR+ needs its own file: `"model": "ms-80ir+"` writes that
+pedal's target word (`0x0290`) and its category names. It has four
+categories only, AMP (`04`), TOOL (`06`), DELAY (`08`) and AMBIENCE (`0f`),
+so the id's top byte must be one of those; the build refuses any other
+group for that model. A utility effect such as a gain goes under TOOL,
+where the pedal keeps its own utility effects.
+[effects/gain-ms80ir](../effects/gain-ms80ir/manifest.json) is the gain
+example built that way: the same kernel, id `06001000`, file `XXGAIN80`.
+What is behind the MS-80IR+ values: effects carrying target `0x0290` and that
+pedal's category names have run on an MS-80IR+ (firmware 1.10), but those
+files had the two values set by hand after the build. A file from this
+`model` line, the `XXGAIN80` example, has been installed on an MS-80IR+
+(firmware 1.10) with `pedal_diy.py`, read back byte-identical, used in the
+current patch and heard working, and uninstalled (the README's "Hardware
+runs for this release").
+
+`0x0290` also has bit `0x0080` set, the bit every stock effect of the other
+three models has, so the target alone does not keep such a file off them;
+the group check does: none of the other three has a TOOL (`06`) category
+(it is MODULATION there), an AMP, or an AMBIENCE, so the installer refuses
+`XXGAIN80` on them. To make the target itself say so, add
+`"target": "0x0200"` next to the `model` line: the build writes that target
+word instead, and the installer refuses the file on any other model. A
+`target` line must keep the model's own bit (`0x0200` for the MS-80IR+,
+`0x0080` for the others), or the build refuses the manifest. No file with
+target `0x0200` from this builder has been installed on a pedal yet.
+
+The MS-60B+ gets its own file too: `"model": "ms-60b+"` writes target
+`0x00a0` and that pedal's category names. Its numbering matches the guitar
+pedals up to MODULATION (`06`) and differs after it: DYNAMICS (`01`), FILTER
+(`02`), DRIVE (`03`), PREAMP (`04`), BASS AMP (`05`), MODULATION (`06`),
+PITCH SHIFT (`07`), SYNTH (`08`), SFX (`09`), DELAY (`0a`), REVERB (`0b`).
+An effect filed under SFX on a guitar pedal (`07`) is therefore `09` here.
+For this model the build also fills the three header bytes at offset 122,
+which every other build leaves zero, with the value the stock files carry for
+the effect's kind: `3d258e` DYNAMICS, `6b1687` FILTER, `ae0158` DRIVE,
+`f80040` BASS AMP, `ff8c00` MODULATION, `ffe500` SYNTH and SFX, `b2db11`
+DELAY, `1b9850` REVERB. PREAMP and PITCH SHIFT stay zero: the stock files in
+each of those two categories carry two different values. [effects/gain-ms60b](../effects/gain-ms60b/manifest.json) is the
+gain example built that way: id `09001000`, file `XXGAIN60`.
+The value is there to match Zoom's own files, not because a pedal was seen to
+need it: on each of the four MS Plus models, a gain build with these three
+bytes zeroed and the same build with the stock value behaved the same (the
+same install, browser group, screen text and Level figures; the icon was not
+compared on the MS-70CDR+ and the MS-80IR+).
+What is behind the MS-60B+ values: they are the values in Zoom's own MS-60B+
+effect files (84 of the 98 carry target `0x00a0`; the other 14, the bass
+amps among them, carry `0x0080`). The `XXGAIN60` example has been installed
+on an MS-60B+ (firmware 1.20) with `pedal_diy.py`, read back byte-identical,
+used in the current patch with its Level measured (3.6 dB left and 3.5 dB
+right between Level 80 and 100), and uninstalled (the README's "Hardware
+runs for this release"). That is one file in the SFX group; the other ten
+groups have not been run there. Every model not listed here is refused.
+
+### One build file for several models
+
+Instead of one manifest per model, a `models` list builds a file for each
+model in one go:
+
+```json
+"id": "07001000",
+"models": ["ms-70cdr+", "ms-60b+", "ms-80ir+"],
+"per_model": {
+  "ms-80ir+": {"group": "TOOL"}
+}
+```
+
+The id is written for the first model in the list, so its top byte names a
+group there (`07`, SFX, on the MS-70CDR+). For every other model the build
+looks up the group with the same name in that model's table and puts its
+number in the id's top byte, keeping the rest of the id: SFX is `09` on the
+MS-60B+, so the file for that pedal gets id `09001000`. This follows the
+recommendation in "One effect on several models" in
+[effect-ids.md](effect-ids.md): a separate id on each model where the group
+number differs, the same id where it does not. A model with no group of that
+name, such as the MS-80IR+, which has no SFX, needs a `per_model` line that
+names one of its own groups; without it the build refuses, and it never picks
+a group by itself. `per_model` can also give a model its own `filename`,
+`description` or `target`. `model` and a top-level `target` cannot be used
+together with `models`.
+
+Each model's files go to `build/<model>/`, for example
+`build/ms-60b+/XXGAIN.ZD2`. The MS-70CDR+ file also serves the MS-50G+, as
+above. [effects/gain-models](../effects/gain-models/manifest.json) builds the
+three gain examples this way, with their own file names and descriptions, and
+the files come out byte-identical to the ones the three single-model
+manifests build.
+
 About `dspload`: every effect declares a DSP load number, and the pedal trusts
 it completely. It sums the DECLARED values of a patch and refuses to add an
 effect that would exceed its budget, without ever measuring what your effect
@@ -101,6 +217,70 @@ The less common keys:
 | init_edit_calls: true | The default. Keep it. Init calls every edit handler, which is how your knob values survive the init re-run the firmware does on EVERY chain edit. Without it, knobs silently revert to defaults whenever the user edits the chain. |
 | strip: true | The default. The shipped blob loses its debug symbols, which are 40% of the file and which the loader never reads. |
 | footswitch: {} | Opt into the firmware's momentary footswitch mode. See [Footswitch](#footswitch-momentary-unlatch-mode) below. |
+| icon_frames: ["tile.png", "edit.png"] | Use your own icon instead of the drawn one. See [A custom icon](#a-custom-icon) below. |
+| icon_invert: true | Your icon_frames are a dark design; the icon file gets the dark flag. See [A custom icon](#a-custom-icon). |
+
+### A custom icon
+
+By default the build draws the icon itself: a border, the `display` words
+and the `badge` box. To use your own artwork, draw it as PNG or PBM files
+and list them in the manifest:
+
+```json
+  "icon_frames": ["icon/tile.png", "icon/edit.png"],
+```
+
+The paths are relative to the manifest. The icon file has two frames and the
+list names them in this order:
+
+1. `72x97`: the tile the pedal shows when you browse effects.
+2. `102x128`: the larger picture on the effect's edit screen.
+
+Each file must be exactly its frame's size; the build refuses any other
+size, a missing file, a file that is neither PNG nor PBM, and a list of any
+other length. PBM is a text image format (`P1`: a short header, then one
+`0` or `1` per pixel, `1` is black), so a frame can be read and edited in
+a text editor and compared with `diff`.
+The pedal shows 1-bit pixels, so the build converts your image: transparent
+areas become white, then every pixel darker than mid-grey (below 128 of 255)
+becomes black and the rest white. Black is ink, as in the build's own
+`build/icon_0.png` and `build/icon_1.png`. Draw in pure black and white if
+you want to see exactly what the pedal will show. With `icon_frames` the
+build adds nothing to your frames: no border, no `display` text, no badge.
+A DIY badge, if you want one, is part of your artwork. REPORT.md names the
+files it used.
+
+In the edit view the pedal draws its own knobs over the upper part of the
+large frame. Zoom's icons are drawn as a stompbox with a row of four knobs
+in that band, so the drawn knobs and the pedal's knobs coincide.
+
+**Dark designs.** About a third of Zoom's icons are dark pedals: a black
+body with white knobs and text. Their icon files carry a flag (the 16-bit
+word at offset 16, set to 1); the stock MS-70CDR+ set has 49 such files out
+of 150. If your frames are a dark design, add:
+
+```json
+  "icon_invert": true,
+```
+
+Your pixels are stored as you drew them; the flag only tells the pedal that
+the icon is dark, and it then draws its knob overlay to match (seen on an
+MS-70CDR+ with a DIY icon: the overlay knobs were drawn inverted). What
+the pedal does with a dark icon that lacks the flag has not been tried.
+`icon_invert` needs `icon_frames`: the default drawn icon is light.
+
+[effects/gain-icon](../effects/gain-icon/manifest.json) is the gain example
+with an icon of its own, file `XXGAINIC`, id `07001050`: a dark pedal with a
+dot, four knobs, the word GAIN, level bars and a footswitch, so its manifest
+sets both keys. Its two frames are PBM files drawn by
+`tools/example_icon.py`, a short script in plain Python you can copy as a
+starting point. The example builds; it has not yet been installed on a
+pedal.
+
+The builder never runs code a manifest names, so an icon renderer script
+cannot be plugged in: a manifest with an `icon_renderer` key is refused. Run
+your renderer yourself, as the example does, save its output as the two
+image files, and list those.
 
 ## Footswitch: momentary (UNLATCH) mode
 

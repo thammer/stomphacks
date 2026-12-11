@@ -3,11 +3,11 @@
 # file. Shared backend: assemble, link and pack. Called by
 # tools/zd2_make_effect.py.
 #
-# Pedal-safe: runs only local TI tools + decode_effect.py; no MIDI. Lives in
-# tools/ and is auto-approved. It does NOT upload anything to the pedal.
+# Pedal-safe: runs only local TI tools + decode_effect.py; no MIDI. It does
+# NOT upload anything to the pedal.
 #
 # Usage:
-#   tools/build_zd2_from_asm.sh <name> <entry_sym> <soname> <container.ZD2> <workdir> [extra_objs] [--no-strip]
+#   tools/build_zd2_from_asm.sh <name> <entry_sym> <soname> <container.ZD2> <workdir> [extra_objs] [--no-strip] [--ti-cgt=<root>]
 # where:
 #   <name>       basename of <workdir>/<name>.asm  (must already be patched)
 #   <entry_sym>  ELF entry symbol, e.g. Dll_MyEffect
@@ -24,6 +24,9 @@
 #                --no-strip for callers that strip later themselves
 #                (tools/zd2_make_effect.py strips at container finalize).
 #                The .out always keeps its symbols either way.
+#   [--ti-cgt=<root>] the TI CGT install root to use (the folder holding
+#                bin/asm6x). zd2_make_effect.py always passes the root it
+#                found; without it, ZOOM_TI_CGT or the macOS default.
 #
 # Produces in <workdir>: <name>.obj, <name>.out, <name>_rebuilt.ZD2
 # Then validates CRC and round-trips the container.
@@ -36,11 +39,17 @@
 
 set -euo pipefail
 
-# filter the --no-strip flag out of the positional args (may appear anywhere)
+# filter the --no-strip and --ti-cgt= flags out of the positional args (may
+# appear anywhere)
 STRIP=1
+TI_ROOT=""
 ARGS=()
 for a in "$@"; do
-    if [ "$a" = "--no-strip" ]; then STRIP=0; else ARGS+=("$a"); fi
+    case "$a" in
+        --no-strip) STRIP=0 ;;
+        --ti-cgt=*) TI_ROOT="${a#--ti-cgt=}" ;;
+        *) ARGS+=("$a") ;;
+    esac
 done
 set -- "${ARGS[@]}"
 
@@ -52,10 +61,13 @@ fi
 NAME="$1"; ENTRY="$2"; SONAME="$3"; CONTAINER="$4"; WORKDIR="$5"; EXTRA_OBJS="${6:-}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-# TI CGT install root: ZOOM_TI_CGT overrides it (if your compiler lives
-# elsewhere); the default is the macOS 8.5.0 install path. Under Git Bash on
+# TI CGT install root: --ti-cgt=<root> first, then ZOOM_TI_CGT (if your
+# compiler lives elsewhere), else the macOS 8.5.0 install path.
+# zd2_make_effect.py always passes --ti-cgt= with the root it found
+# (tools/ti_cgt_root.py probes the standard install locations), so a build
+# through it links with the tools it compiled with. Under Git Bash on
 # Windows, "$TI/asm6x" resolves asm6x.exe automatically (MSYS appends .exe).
-TI="${ZOOM_TI_CGT:-/Applications/ti/ti-cgt-c6000_8.5.0.LTS}/bin"
+TI="${TI_ROOT:-${ZOOM_TI_CGT:-/Applications/ti/ti-cgt-c6000_8.5.0.LTS}}/bin"
 # venv interpreter: Windows (Git Bash) has .venv/Scripts/python.exe, POSIX has
 # .venv/bin/python3.
 if [ -x "$ROOT/.venv/Scripts/python.exe" ]; then
@@ -65,6 +77,11 @@ else
 fi
 DECODE="$ROOT/zoom-zt2/decode_effect.py"
 CMD="$WORKDIR/ZD2.cmd"
+
+# Both are needed at the pack step. Check them here, so a missing one stops
+# the build before assemble and link with a line that says what to do.
+[ -x "$PY" ] || { echo "missing $PY: create the virtual environment first (README, 'Getting started': python3 -m venv .venv, then pip install -r requirements.txt)"; exit 1; }
+[ -f "$DECODE" ] || { echo "missing $DECODE: clone mungewell/zoom-zt2 into the repo root first (README, 'Getting started')"; exit 1; }
 
 [ -f "$WORKDIR/$NAME.asm" ] || { echo "missing $WORKDIR/$NAME.asm"; exit 1; }
 [ -f "$CMD" ] || { echo "missing linker command file $CMD"; exit 1; }

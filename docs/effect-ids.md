@@ -29,12 +29,33 @@ install.
 
 ## How ids are structured
 
-The top byte is the effect group. It also decides which category the effect
-shows up under in the pedal's browser. The group numbers are per model: the
-same number names a different category on another pedal, and each model uses
-only some of the numbers. The table below shows the groups the stock effects
-use on each MS Plus pedal. See also zoom-explorer, ZoomDevice.ts,
-getCategoryNameFromID().
+The effect's group, the category it shows up under in the pedal's browser,
+is the byte at offset `0x5F` of the ZD2 header, the byte just before the id
+(the id is the little-endian word at `0x60` to `0x63`, so its top byte sits
+at `0x63`; [zd2-format.md](zd2-format.md) has the layout). The id's top byte
+carries the group number too, by convention: it equals the byte at `0x5F` in
+all 633 stock files checked, but the pedal does not use it to place the
+effect (the tests below). The pedal's effect list (`FLST_SEQ.ZT2`) is split
+into group sections, and an effect's entry belongs in the section of its
+`0x5F` byte. Keep the two group bytes equal in your own effects too: it is
+Zoom's convention, and the build and install tools here keep all three
+equal.
+
+When they differ, one set of tests on one MS-70CDR+ (firmware 1.20) read as
+follows. The browser column followed the header byte at `0x5F`. It did not
+follow the id's top byte: a file with id top byte `09` and header byte `06`
+showed under MODULATION (`06`). It did not follow the effect-list section
+either: an unchanged file with header byte `07` (SFX), listed under section
+`06` (MODULATION), stayed in the SFX column. The list only set where it sat
+inside that column, which moved it from the top to the bottom. So on that
+pedal, moving an effect to another column takes different file bytes; editing
+the effect list alone does not do it. Other models and firmware versions
+have not been tried.
+
+The group numbers are per model: the same number names a different category
+on another pedal, and each model uses only some of the numbers. The table
+below shows the groups the stock effects use on each MS Plus pedal. See also
+zoom-explorer, ZoomDevice.ts, getCategoryNameFromID().
 
 | Top byte | MS-70CDR+ | MS-50G+ | MS-60B+ | MS-80IR+ | MS-200D+ |
 |---|---|---|---|---|---|
@@ -52,7 +73,10 @@ getCategoryNameFromID().
 | 0f | - | - | - | AMBIENCE | - |
 | 1d | - | - | - | - | DRIVE |
 
-A dash means that no stock effect on that model uses the group. The names are
+A dash means that no stock effect on that model uses the group. On the
+MS-70CDR+ an effect of your own can still use DRIVE (`03`) or PREAMP (`04`),
+as on the MS-50G+: the pedal then shows a new column for that group in its
+effect browser. The names are
 the ones the stock effect files carry in their own headers. The group list in
 `zoomzt2.py` (mungewell/zoom-zt2) is one list for all models (`04` AMP, `05`
 CABINET, `0b` PEDAL), so its labels are not always the ones in this table.
@@ -60,6 +84,33 @@ CABINET, `0b` PEDAL), so its labels are not always the ones in this table.
 The rest of the id is the effect's identity within its group, and stock
 effects sit at low values there. You can see the full stock catalogue for your
 own pedal by reading it back, or in the zoom-zt2 catalog files.
+
+## One effect on several models
+
+The same effect can go on pedals that number its group differently: SFX is
+`07` on the MS-70CDR+ and the MS-50G+ and `09` on the MS-60B+. The
+recommendation here is to give the effect a separate id on each model where
+the group number differs, with that model's group number as the top byte, and
+to build one file per model. The build does this for you: list the models in
+the manifest's `models` line, and it writes one file per model with that
+model's group number as the id's top byte (see "One build file for several
+models" in [building-effects.md](building-effects.md)). The gain examples
+follow it: `XXGAIN` is `07001000`, `XXGAIN60` is
+`09001000`, `XXGAIN80` is `06001000`. Two reasons. It is Zoom's own
+convention: in every stock file the id's top byte is the group. And older
+copies of zoom-zt2, and other software built on the same assumption, read the
+id's top byte as the group, so a file whose id and header disagree is misread
+by them.
+
+The other scheme, one id on every model with only the header's group byte and
+group name changed per model, is not one the tools here produce or install
+today. The build tool derives the group byte from the id. The installer
+refuses a file whose group byte at offset 95 differs from its id's top byte,
+and refuses to edit an effect list that already holds an entry whose section
+differs from its id's top byte; the backup tool stops with `BACKUP
+INCOMPLETE` on such a list. Other installers can write such an entry. An
+older zoom-zt2 copy reads such a list short and writes the short list back
+(see "Installing and updating effects" in [SAFETY.md](../SAFETY.md)).
 
 ## Picking an id
 
@@ -72,10 +123,12 @@ people.
    `low16 0x1000` to `0x13ff` (any group byte). These ids are throwaway: reuse
    them freely as an effect changes, and name the build with an `XX` prefix so
    it is obviously expendable. `low16 0x1400` to `0x1fff` is reserved, so do
-   not pick ids from it. The older DIY page `07000f00` to `07000fff`
-   works too, but Zoom occupies both ends of it (`07000f00` is the stock LINE
-   SEL effect and `07000ff0` is the pedal's built-in BPM module, which has no
-   file but still owns the id), so prefer the playground. The installer refuses
+   not pick ids from it. The older DIY page `07000f00` to `07000fff` is
+   still accepted: the installer takes the whole page and the build tool
+   takes `07000f07` to `07000fff`. But Zoom occupies both ends of that page
+   (`07000f00` is the stock LINE SEL effect and `07000ff0` is the pedal's
+   built-in BPM module, which has no file but still owns the id). So use
+   the playground. The installer refuses
    those two stock ids either way.
 
 2. For an effect you will distribute, get an id range of your own first, so
@@ -86,18 +139,22 @@ people.
    and the first one, `0x2000` to `0x23ff`, is mine. How it works is in
    [id-scheme.md](id-scheme.md). The effects in this repo are examples, so they
    stay in the playground, with the SFX group byte `07` for the MS-70CDR+, at
-   `07001000` (DIY Gain), `07001010` (WfSplit), `07001020` (WfMerge) and
-   `07001030` (WfSwap). Copy the gain folder, and before you distribute, change
-   the id to one in your own range and the `author` in the manifest to you.
+   `07001000` (DIY Gain), `07001010` (WfSplit), `07001020` (WfMerge),
+   `07001030` (WfSwap) and `07001050` (Icon Gain). Copy the gain folder,
+   and before you distribute, change the id to one in your own range and the
+   `author` in the manifest to you.
 
 3. The safe installer only ever touches DIY ids. `tools-pedal/pedal_diy.py`
    installs or uninstalls an effect only if its id is in a DIY range AND its id,
    name and filename match no stock effect. It is fail-closed: an id outside the
    DIY range is refused outright, so the wrapper cannot act on a stock effect by
    accident. Keep your effect in a DIY range and you keep that safety net; take
-   it out and you lose it and have to drive the raw install by hand.
-   See [../tools-pedal/README.md](../tools-pedal/README.md) and
-   [../SAFETY.md](../SAFETY.md).
+   it out and you lose it: the installer refuses, and a raw install with
+   zoom-zt2 is then checked by nobody but you. Read why it refused first. If it
+   says the effect list on the pedal does not validate, do not drive zoom-zt2 by
+   hand at all: the stock tool reads such a list short and would write the short
+   list back (see "Installing and updating effects" in [../SAFETY.md](../SAFETY.md)).
+   See also [../tools-pedal/README.md](../tools-pedal/README.md).
 
 4. Do not collide with your own effects either. If you already have DIY effects
    installed, keep their ids distinct. Read the pedal back to see what is on it
@@ -138,3 +195,7 @@ not a settled standard.
   share an id. Untested, deliberately.
 * Whether ids have to be unique across all pedal models, or only per model.
   Unknown. Assume global uniqueness to be safe.
+* Which byte places an effect in the browser on models other than the
+  MS-70CDR+, and on other firmware. On one MS-70CDR+ (firmware 1.20) it was
+  the header byte at `0x5F` (see "How ids are structured"); nothing else
+  has been tried.

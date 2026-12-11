@@ -2,9 +2,11 @@
 """mock_pedal.py - an in-process fake pedal for testing the TRANSFER TOOLS.
 
 Speaks the same SysEx dialect a real MS Plus pedal does - the file API
-(`60 ..`), PC/editor mode, and the autosave parameter write - entirely in
-memory, with FAULT INJECTION: it can go dead mid-transfer, swallow single
-replies, report error statuses, or corrupt data, on command.
+(`60 ..`), PC/editor mode, the autosave parameter write, and the three
+patch READS (`44` patch info, `46 00 00` one saved patch, `64 13` the
+current patch) - entirely in memory, with FAULT INJECTION: it can go dead
+mid-transfer, swallow single replies, report error statuses, or corrupt
+data, on command.
 
 Why it exists: the one behaviour of a transfer tool that must never be
 discovered on real hardware is what it does when the transfer FAILS. A pedal
@@ -87,12 +89,24 @@ class MockPedal:
     to look like a connected mido port pair for pedal-level code."""
 
     def __init__(self, files=None, autosave=1, disk_available=4 * 1024 * 1024,
-                 wedged=False):
+                 wedged=False, patches=None, current_patch=None,
+                 bank_size=10):
         self.files = dict(files or {})
         self.autosave = autosave
         self.autosave_stuck_on = False   # a pedal that refuses to turn it off
         self.disk_available = disk_available
         self.fault = None
+        # The patch memories, in order (patch 1 first), and the current
+        # (edit-buffer) patch, as raw patch bytes; b"" is a reply with no data.
+        # None = the pedal does not answer the patch reads at all.
+        self.patches = None if patches is None else list(patches)
+        self.current_patch = current_patch
+        self.bank_size = bank_size
+        # patch-read faults: 'slot_silent' = slot N (1-based) never
+        # answers; 'slot_bad_crc' = slot N answers with a wrong CRC;
+        # 'current_silent' = the current-patch read never answers
+        self.patch_fault = None
+        self.patch_fault_slot = None
 
         self.replies = []
         self.rx_log = []          # every payload received, even when dead
@@ -249,6 +263,13 @@ class MockPedal:
         elif cmd == 0x51:                     # editor off
             self.editor = 0
             self._emit(MODE_ACK)
+        elif cmd == 0x44:                     # patch info
+            self._patch_info()
+        elif cmd == 0x46 and len(payload) >= 10 and payload[4:6] == [0, 0]:
+            self._slot_dump(payload[6] | (payload[7] << 7),
+                            payload[8] | (payload[9] << 7))
+        elif cmd == 0x64 and len(payload) == 5 and payload[4] == 0x13:
+            self._current_dump()              # current patch read
         elif cmd == 0x64 and len(payload) >= 13 and payload[4] == 0x20 \
                 and payload[5] == 0x00:       # parameter write
             slot, param = payload[6], payload[7]
@@ -263,6 +284,46 @@ class MockPedal:
                         value & 0x7F, (value >> 7) & 0x7F, 0, 0, 0])
         elif cmd == 0x60:
             self._file_api(payload)
+
+    # ---- the patch reads (no state changes)
+
+    def _patch_reply(self, head, data, bad_crc=False):
+        crc = fs.crc32_tail(data)
+        if bad_crc:
+            crc[0] ^= 0x01
+        return (head + [len(data) & 0x7F, (len(data) >> 7) & 0x7F]
+                + list(fs.pack7(data)) + crc)
+
+    def _patch_info(self):
+        if self.patches is None:
+            return
+        n, size, bank = len(self.patches), 848, self.bank_size
+        self._emit([0x52, 0x00, 0x6E, 0x43, n & 0x7F, n >> 7,
+                    size & 0x7F, size >> 7, 0x00, 0x00,
+                    bank & 0x7F, bank >> 7])
+
+    def _slot_dump(self, bank, program):
+        if self.patches is None:
+            return
+        number = bank * self.bank_size + program + 1
+        if not 1 <= number <= len(self.patches):
+            return
+        if self.patch_fault == "slot_silent" \
+                and number == self.patch_fault_slot:
+            return
+        head = [0x52, 0x00, 0x6E, 0x45, 0x00, 0x00, bank & 0x7F, bank >> 7,
+                program & 0x7F, program >> 7]
+        self._emit(self._patch_reply(
+            head, bytes(self.patches[number - 1]),
+            self.patch_fault == "slot_bad_crc"
+            and number == self.patch_fault_slot))
+
+    def _current_dump(self):
+        if self.current_patch is None or self.patch_fault == "current_silent":
+            return
+        # byte 5 is 01 in the replies pedals have sent
+        self._emit(self._patch_reply([0x52, 0x00, 0x6E, 0x64, 0x12, 0x01],
+                                     bytes(self.current_patch)))
 
     def _file_api(self, payload):
         sub = payload[4] if len(payload) > 4 else None

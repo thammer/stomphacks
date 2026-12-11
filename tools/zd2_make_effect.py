@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Build a ZD2 effect for the MS-70CDR+ from a C kernel and a manifest.json.
+"""Build a ZD2 effect for an MS Plus pedal from a C kernel and a manifest.json.
+
+The manifest's "model" line picks the pedal model the file is for:
+"ms-70cdr+" (the default) and "ms-50g+" share one file; "ms-60b+" and
+"ms-80ir+" each get their own (docs/building-effects.md). A "models" list
+instead builds one file per model into build/<model>/, each with that
+model's group number as the id's top byte (expand_models below; the
+offline checks: --selftest).
 
 You write the audio kernel in C and describe the effect (name, id, knobs,
 defaults) in a manifest.json; this tool compiles the kernel with the TI
@@ -14,15 +21,9 @@ Usage (from the repo root):
 
 The default and recommended scaffold is "cleanroom": the whole DSP blob is
 generated from assembly written to the documented ABI
-(tools/zd2_cleanroom.py, docs/zd2-abi.md). Its output contains no Zoom code
+(tools/zd2_scaffold.py, docs/zd2-abi.md). Its output contains no Zoom code
 and is MIT-shareable. This is the path the gain example uses and the one
 this repo supports out of the box.
-
-There is a second scaffold, "bitcrush", which transforms a stock effect
-binary instead of generating one from scratch. It needs Zoom-derived anchor
-fragments that are not part of this repository, so it fails closed here, and
-its output would contain Zoom code that cannot be shared
-(docs/ip-and-licensing.md). The gain example does not use it.
 
 What the cleanroom path does:
   1. Generates sh_params.h (a param -> coefficient-slot map) and compiles
@@ -64,17 +65,20 @@ import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import Optional
 
 ROOT = Path(__file__).resolve().parent.parent
-# TI C6000 install root: override with the ZOOM_TI_CGT env var if your
-# compiler lives somewhere else. The default is the macOS 8.5.0 install path.
-TI = Path(os.environ.get("ZOOM_TI_CGT",
-                         "/Applications/ti/ti-cgt-c6000_8.5.0.LTS")) / "bin"
+# TI C6000 install root: the ZOOM_TI_CGT env var overrides it; else the
+# newest install in the platform's standard location (tools/ti_cgt_root.py:
+# /Applications/ti, /opt/ti or $HOME/ti, C:/programs or C:/ti). The root
+# found is handed to build_zd2_from_asm.sh as its --ti-cgt= argument.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ti_cgt_root import ti_cgt_root  # noqa: E402
+TI = ti_cgt_root() / "bin"
 # venv interpreter differs by OS: Scripts/python.exe on Windows, bin/python3
 # elsewhere.
 PY = ROOT / (".venv/Scripts/python.exe" if os.name == "nt"
              else ".venv/bin/python3")
-SCAFFOLD_DIR = ROOT / "rebuild" / "bitcrush"
 
 sys.path.insert(0, str(ROOT / "zoom-zt2"))
 
@@ -92,14 +96,11 @@ OK_RELOC_TYPES = {0x01: "R_C6000_ABS32",
 # setting after any tuner use. coeff[2] is the stock output-level convention
 # and is likewise not handed out by default. Both stay reachable through an
 # explicit "slot" (the build prints a warning). The default order is
-# therefore [5..14]: up to 10 params. Cleanroom scaffold only: its
-# _Coe/init-memcpy are 16 words / 64 B; the bitcrush scaffold keeps the
-# stock 12-word table and its own proven 9-slot order.
+# therefore [5..14]: up to 10 params. The scaffold's _Coe/init-memcpy are
+# 16 words / 64 B.
 FREE_COEFF_SLOTS = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
 UNSAFE_DEFAULT_SLOTS = {2: "the stock output-level convention slot",
                         3: "the slot the firmware zeroes at tuner close"}
-BITCRUSH_COEFF_SLOTS = [3, 5, 6, 7, 8, 9, 10, 11, 2]
-BITCRUSH_MAX_PARAMS = 9
 
 # Selector value-label tables (manifest "values"). The generated GetString
 # function copies one fixed-stride entry to the host's display buffer, so the
@@ -118,33 +119,6 @@ AUDIO_ADDR = 0x7800
 
 CALLEE_SAVED = ["A10", "A11", "A12", "A13", "A14", "A15",
                 "B10", "B11", "B12", "B13", "B14"]
-
-# --------------------------------------------------------------------------
-# Scaffold anchors (bitcrush scaffold only): literal fragments of a stock
-# effect's disassembly used as exact-match search/replace anchors. They are
-# Zoom-derived, so they are not part of this repository; they load lazily
-# from a separate module, and the cleanroom scaffold path never touches them.
-# --------------------------------------------------------------------------
-
-_ANCHORS = None
-
-
-def load_scaffold_anchors():
-    """Lazy-load the Zoom-derived bitcrush-scaffold anchors (private)."""
-    global _ANCHORS
-    if _ANCHORS is None:
-        p = SCAFFOLD_DIR / "scaffold_anchors.py"
-        if not p.exists():
-            sys.exit(f"scaffold 'bitcrush' needs {p} (Zoom-derived anchors, "
-                     "not included in this repository; see "
-                     "docs/ip-and-licensing.md); use "
-                     '"scaffold": "cleanroom" instead')
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("scaffold_anchors", p)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        _ANCHORS = mod
-    return _ANCHORS
 
 # The host smoothing service rate stock VOL/Bal register (docs/zd2-abi.md
 # ctx word 4): 0x3a77c5f5 ~= 9.456e-4 as float32.
@@ -352,6 +326,7 @@ def _bash():
     return "bash"
 
 
+
 # --------------------------------------------------------------------------
 # manifest
 # --------------------------------------------------------------------------
@@ -362,17 +337,48 @@ def _bash():
 # keeps the old file. So filenames need the same collision discipline as
 # ids: every author gets a unique 2-letter prefix together with their id
 # range, and a filename is the prefix plus up to 6 name characters.
-# Playground ids (low16 below the 0x2000 publish line) may use the "XX"
-# marker instead of the author prefix. The registry
+# Playground ids may use the "XX" marker instead of the author prefix, and
+# a manifest without an "author" line must: such a build belongs to nobody,
+# so it is a playground build by definition. The registry
 # [ids/effect-authors.json](../ids/effect-authors.json) is the source of
 # truth; this table mirrors it so the tool also works standalone. The
 # convention is described in docs/id-scheme.md.
+#
+# The id rule, by low16 (with byte98 = 0 and a group byte of 1 to 29, the
+# byte98 and group part of the installer's rule; the installer itself
+# accepts the whole of 0x1000 and up, so that a reserved-range file stays
+# removable):
+#   0x1000..0x13ff  playground: own pedal only, reusable, never distributed
+#   0x1400..0x1fff  reserved: refused
+#   0x2000..0xffff  author ranges: one per author, assigned by issue
+# plus the older group-7 page 0x07000f07..0x07000fff, also playground.
+# Below that is stock territory and is refused. "allow_any_id" lifts the
+# id rule (not the filename rule) for experiments.
 PLAYGROUND_PREFIX = "XX"
-PLAYGROUND_LOW16_MAX = 0x1FFF        # low16 <= this = playground id
+PLAYGROUND_LOW16 = (0x1000, 0x13FF)
+RESERVED_LOW16 = (0x1400, 0x1FFF)
+AUTHOR_LOW16_MIN = 0x2000
+LEGACY_PAGE = (0x07000F07, 0x07000FFF)
 AUTHOR_PREFIXES = {
     "waveformer": ("WF", ()),        # (prefix, alias prefixes)
 }
-DEFAULT_AUTHOR = "waveformer"        # the example manifests in this repo
+
+
+def id_class(eid: int) -> str:
+    """'playground', 'reserved', 'author' or 'stock' for an effect id, by
+    the rule above."""
+    if LEGACY_PAGE[0] <= eid <= LEGACY_PAGE[1]:
+        return "playground"
+    group, byte98, low16 = (eid >> 24) & 0xFF, (eid >> 16) & 0xFF, eid & 0xFFFF
+    if byte98 != 0 or not 0x01 <= group <= 0x1D:
+        return "stock"
+    if PLAYGROUND_LOW16[0] <= low16 <= PLAYGROUND_LOW16[1]:
+        return "playground"
+    if RESERVED_LOW16[0] <= low16 <= RESERVED_LOW16[1]:
+        return "reserved"
+    if low16 >= AUTHOR_LOW16_MIN:
+        return "author"
+    return "stock"
 
 
 def author_prefix_table() -> dict:
@@ -400,13 +406,13 @@ def author_prefix_table() -> dict:
 # Stock display-NAME collision rule, enforced at build time. Described in
 # docs/id-scheme.md next to the filename convention above.
 #
-# The pedal's effect browser lists effects by their DISPLAY NAME (the 11-byte
-# ASCII field at container offset 100, which this tool stamps from the
-# manifest "name"), so two effects sharing a name cannot be told apart there.
-# tools-pedal/pedal_diy.py already refuses to INSTALL a DIY effect whose name
-# matches a stock one, but that gate fires at the pedal, long after the
-# effect has been built, given an icon, given an id and written up. This is
-# the same rule at the first moment it is cheap to obey.
+# The effect name is the 11-byte ASCII field at container offset 100, which
+# this tool stamps from the manifest "name". tools-pedal/pedal_diy.py
+# refuses to INSTALL a DIY effect whose name matches a stock one, so the
+# two can never be confused at install time or in a patch. But that gate
+# fires at the pedal, long after the effect has been built, given an icon,
+# given an id and written up. This is the same rule at the first moment it
+# is cheap to obey.
 #
 # SCOPE: the MS Plus SERIES-WIDE union of stock names, which is exactly the
 # set pedal_diy refuses on (tools-pedal/stock_catalog.py). Matching that set
@@ -497,8 +503,10 @@ def stock_name_key(name: str) -> str:
 STOCK_NAME_INDEX = {stock_name_key(n): n for n in STOCK_EFFECT_NAMES}
 
 
-def load_manifest(path: Path) -> dict:
-    m = json.loads(path.read_text())
+def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
+    """The checked manifest. `data` is the manifest already read (one
+    model's manifest from expand_models); without it, `path` is read."""
+    m = json.loads(path.read_text()) if data is None else data
     problems = []
 
     def need(key, typ):
@@ -511,52 +519,171 @@ def load_manifest(path: Path) -> dict:
         die("; ".join(problems))
 
     m.setdefault("scaffold", "cleanroom")
-    if m["scaffold"] not in ("bitcrush", "cleanroom"):
-        problems.append("scaffold must be 'cleanroom' (default) or 'bitcrush'")
+    if m["scaffold"] != "cleanroom":
+        problems.append("scaffold must be 'cleanroom' (the default)")
     # symbol stem for the generated code (cleanroom names its own symbols)
     m["sym"] = re.sub(r"[^A-Za-z0-9]", "", m["name"])
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", m["sym"]):
         problems.append(f"name '{m['name']}' must start with a letter "
                         "(symbol stem)")
 
+    if not isinstance(m.setdefault("allow_any_id", False), bool):
+        problems.append("allow_any_id must be true or false")
     if not re.fullmatch(r"[0-9a-fA-F]{8}", m["id"]):
         problems.append(f"id '{m['id']}' must be 8 hex digits")
-    else:
-        idv = int(m["id"], 16)
-        if idv < 0x07000F07 and not m.get("allow_any_id"):
+    elif not m["allow_any_id"]:
+        cls = id_class(int(m["id"], 16))
+        if cls == "reserved":
             problems.append(
-                f"id {m['id']} < 07000f07: ids below are stock/used/"
-                "reserved; set allow_any_id to override")
+                f"id {m['id']} is in the reserved range (low16 "
+                "0x1400-0x1fff): pick a playground id (low16 "
+                "0x1000-0x13ff) or an id in your author range "
+                "(docs/id-scheme.md)")
+        elif cls == "stock":
+            problems.append(
+                f"id {m['id']} is outside the DIY ranges (stock effects "
+                "live there): use a playground id (low16 0x1000-0x13ff) or "
+                "an id in your author range (docs/effect-ids.md, "
+                "docs/id-scheme.md); allow_any_id overrides this")
     if not re.fullmatch(r"[A-Z0-9_]{1,8}", m["filename"]):
         problems.append("filename must be 1-8 chars of A-Z 0-9 _")
-    # The 2-letter author-prefix rule (see AUTHOR_PREFIXES above). Only
-    # judged once filename and id are individually well-formed, so a broken
-    # manifest reports its real problem instead of a spurious prefix one.
-    author = m.setdefault("author", DEFAULT_AUTHOR)
-    if not isinstance(author, str):
+    # The 2-letter prefix rule (see AUTHOR_PREFIXES above). Only judged once
+    # filename and id are individually well-formed, so a broken manifest
+    # reports its real problem instead of a spurious prefix one. Without an
+    # "author" line the build belongs to nobody: playground id, XX filename.
+    author = m.setdefault("author", None)
+    if author is not None and not isinstance(author, str):
         problems.append("author must be a string (registry nickname)")
     elif (re.fullmatch(r"[A-Z0-9_]{1,8}", m["filename"])
-            and re.fullmatch(r"[0-9a-fA-F]{8}", m["id"])):
-        entry = author_prefix_table().get(author.lower())
-        if entry is None:
-            problems.append(
-                f"author '{author}' has no registered filename prefix; "
-                "register a 2-letter prefix in ids/effect-authors.json "
-                "(docs/id-scheme.md)")
-        else:
-            prefix, aliases = entry
-            accepted = {prefix, *aliases}
-            playground = (int(m["id"], 16) & 0xFFFF) <= PLAYGROUND_LOW16_MAX
-            if playground:
-                accepted.add(PLAYGROUND_PREFIX)
-            if not m["filename"].startswith(tuple(accepted)):
+            and re.fullmatch(r"[0-9a-fA-F]{8}", m["id"])
+            and (m["allow_any_id"] or id_class(int(m["id"], 16))
+                 in ("playground", "author"))):
+        # (a reserved or stock id has already been reported above; the
+        # filename rule is judged against a valid id only)
+        playground = id_class(int(m["id"], 16)) == "playground"
+        if author is None:
+            if not playground:
                 problems.append(
-                    f"filename '{m['filename']}' must start with one of "
-                    f"{sorted(accepted)} for "
-                    + ("a playground id" if playground
-                       else "an id in an author range")
-                    + f" by author '{author}' (filename-uniqueness "
-                    "convention, docs/id-scheme.md)")
+                    f"id {m['id']} is not a playground id, so the manifest "
+                    "needs an \"author\" line with your row in "
+                    "ids/effect-authors.json; without one, use a playground "
+                    "id (low16 0x1000-0x13ff) (docs/id-scheme.md)")
+            elif not m["filename"].startswith(PLAYGROUND_PREFIX):
+                problems.append(
+                    f"filename '{m['filename']}' must start with "
+                    f"{PLAYGROUND_PREFIX}: a build without an \"author\" "
+                    "line is a playground build (docs/id-scheme.md)")
+        else:
+            entry = author_prefix_table().get(author.lower())
+            if entry is None:
+                problems.append(
+                    f"author '{author}' has no registered filename prefix; "
+                    "register a 2-letter prefix in ids/effect-authors.json "
+                    "(docs/id-scheme.md)")
+            else:
+                prefix, aliases = entry
+                accepted = {prefix, *aliases}
+                if playground:
+                    accepted.add(PLAYGROUND_PREFIX)
+                if not m["filename"].startswith(tuple(accepted)):
+                    problems.append(
+                        f"filename '{m['filename']}' must start with one of "
+                        f"{sorted(accepted)} for "
+                        + ("a playground id" if playground
+                           else "an id in an author range")
+                        + f" by author '{author}' (filename-uniqueness "
+                        "convention, docs/id-scheme.md)")
+    # "model": the pedal model the container is built FOR. It picks the
+    # header's category name (that model's own group table) and its target
+    # word (zd2_from_scratch.MODEL_TARGETS). Default: the MS-70CDR+, which
+    # builds byte for byte what a manifest without the line always built.
+    # The MS-50G+ shares that table and target. The id's group byte must be
+    # a category of the model.
+    # "target": the container's target word, when the model's default is
+    # not what you want, e.g. "0x0200" for a file only an MS-80IR+ takes
+    # (the default for that model, 0x0290, also carries the 0x0080 bit of
+    # the other three). It must keep the model's own bit
+    # (zd2_from_scratch.MODEL_OWN_BIT).
+    target = m.get("target")
+    if target is not None:
+        if isinstance(target, str) and re.fullmatch(r"0x[0-9a-fA-F]{1,4}",
+                                                     target):
+            target = int(target, 16)
+        if not isinstance(target, int) or isinstance(target, bool):
+            problems.append("target must be a hex string, e.g. \"0x0200\"")
+            target = None
+        m["target"] = target
+    model = m.setdefault("model", "ms-70cdr+")
+    if not isinstance(model, str):
+        problems.append("model must be a string, e.g. \"ms-80ir+\"")
+    else:
+        m["model"] = model = model.lower()
+        import zd2_from_scratch as _zfs
+        try:
+            _zfs.model_target(model, target)
+            if re.fullmatch(r"[0-9a-fA-F]{8}", m["id"]):
+                _zfs.group_name(int(m["id"], 16) >> 24, model)
+        except ValueError as e:
+            problems.append(f"model: {e}")
+    # "icon_frames": the author's own icon, as PNG or PBM files (paths
+    # relative to the manifest; Pillow names any netpbm file "PPM"), one per
+    # frame of the standard DIY geometry and in its
+    # order (zd2_from_scratch.ICON_FRAMES: the 72x97 browser tile, then the
+    # 102x128 edit view). Without the key the build draws its own icon from
+    # "display" and "badge". The builder never runs code a manifest names,
+    # so an icon renderer script is refused: render the icon to image files
+    # and list them here. Only the image headers are read at this point;
+    # make_icon converts the pixels. "icon_invert": true marks the frames
+    # as a dark design: the icon file's flag word at offset 16 becomes 1,
+    # as in Zoom's own dark icons, and the pedal then draws its knob
+    # overlay in the matching polarity. The pixels are stored as drawn.
+    if "icon_renderer" in m:
+        problems.append(
+            '"icon_renderer" is not supported: this builder never runs code '
+            "a manifest names. Render the icon to PNG or PBM files and list "
+            'them in "icon_frames" (docs/building-effects.md)')
+    if not isinstance(m.setdefault("icon_invert", False), bool):
+        problems.append("icon_invert must be true or false")
+    elif m["icon_invert"] and "icon_frames" not in m:
+        problems.append("icon_invert needs icon_frames: the drawn default "
+                        "icon is a light design")
+    frames = m.setdefault("icon_frames", None)
+    m["icon_frame_paths"] = None
+    if frames is not None:
+        import zd2_from_scratch as _zfs
+        geo = _zfs.ICON_FRAMES
+        want = ", ".join(f"{w}x{h}" for w, h in geo)
+        if (not isinstance(frames, list) or len(frames) != len(geo)
+                or not all(isinstance(f, str) for f in frames)):
+            problems.append(f"icon_frames must list {len(geo)} image paths "
+                            f"(PNG or PBM), one per frame, in this order: "
+                            f"{want}")
+        else:
+            from PIL import Image
+            paths = []
+            for f, (w, h) in zip(frames, geo):
+                fp = (path.parent / f).resolve()
+                if not fp.is_file():
+                    problems.append(f"icon_frames: not found: {fp}")
+                    continue
+                try:
+                    with Image.open(fp) as im:
+                        fmt, size = im.format, im.size
+                except OSError as e:
+                    problems.append(f"icon_frames: {f} is not a readable "
+                                    f"image ({e})")
+                    continue
+                if fmt not in ("PNG", "PPM"):
+                    problems.append(f"icon_frames: {f} is {fmt}, not PNG "
+                                    f"or PBM")
+                elif size != (w, h):
+                    problems.append(f"icon_frames: {f} is "
+                                    f"{size[0]}x{size[1]}; that frame is "
+                                    f"{w}x{h} (the frames: {want})")
+                else:
+                    paths.append(str(fp))
+            if len(paths) == len(geo):
+                m["icon_frame_paths"] = paths
     if not (1 <= len(m["name"]) <= 10) or not m["name"].isascii():
         problems.append("name must be 1-10 ascii chars")
     # Stock display-NAME collision (see STOCK_EFFECT_NAMES above). The escape
@@ -569,24 +696,19 @@ def load_manifest(path: Path) -> dict:
         if m.get("allow_stock_name_collision") is True:
             warn(f"name '{m['name']}' collides with the stock effect "
                  f"'{stock_hit}'; building anyway because the manifest sets "
-                 "allow_stock_name_collision. The two cannot be told apart "
-                 "in the pedal's browser, and an EXACT stock-name match is "
+                 "allow_stock_name_collision. An EXACT stock-name match is "
                  "still refused at install time by tools-pedal/pedal_diy.py")
         else:
             problems.append(
                 f"name '{m['name']}' collides with the stock effect "
-                f"'{stock_hit}': two effects with the same name cannot be "
-                "told apart in the pedal's browser, and "
-                "tools-pedal/pedal_diy.py refuses to install it. Rename it "
+                f"'{stock_hit}': tools-pedal/pedal_diy.py refuses to "
+                "install an effect named like a stock one. Rename it "
                 "(a distinguishing suffix is enough: 'Tremolo AW' does not "
                 'collide), or set "allow_stock_name_collision": true to '
                 "build it anyway (docs/id-scheme.md)")
     # param cap: 10 on cleanroom (the default order [5..14] inside the
-    # 16-word _Coe; slots 2 and 3 are only reachable explicitly), 9 on the
-    # bitcrush scaffold (its stock 12-word _Coe/48-B memcpy are untouched by
-    # the transform).
-    free_slots = (FREE_COEFF_SLOTS if m["scaffold"] == "cleanroom"
-                  else BITCRUSH_COEFF_SLOTS[:BITCRUSH_MAX_PARAMS])
+    # 16-word _Coe; slots 2 and 3 are only reachable explicitly).
+    free_slots = FREE_COEFF_SLOTS
     if not (1 <= len(m["params"]) <= len(free_slots)):
         problems.append(f"1..{len(free_slots)} params supported on the "
                         f"{m['scaffold']} scaffold")
@@ -778,15 +900,12 @@ def load_manifest(path: Path) -> dict:
                         "lives in the word after the declared state")
     # "init_edit_calls": stock-style init-time edit-handler CALLPs so the
     # user's params survive the _init re-run the host does on every chain
-    # edit. Default ON for cleanroom; the stock scaffold path has no hook for
-    # it (its init edit-call removal is part of the transform); migrate the
-    # effect to cleanroom instead.
+    # edit. Default ON.
     iec = m.setdefault("init_edit_calls", m.get("scaffold") == "cleanroom")
     if not isinstance(iec, bool):
         problems.append("init_edit_calls must be true or false")
     elif iec and m.get("scaffold") != "cleanroom":
-        problems.append("init_edit_calls requires the cleanroom scaffold "
-                        "(stock scaffold keeps the edit-call removal)")
+        problems.append("init_edit_calls requires the cleanroom scaffold")
     # host smoothing depends on init_edit_calls: without the init-time edit
     # CALLPs the ctx[4] service degrades to instant writes (docs/zd2-abi.md
     # ctx word 4). Refuse the silent footgun.
@@ -982,8 +1101,13 @@ def load_manifest(path: Path) -> dict:
                                "init_name": init}
     m.setdefault("version", "1.00")
     m.setdefault("display", m["name"])
-    m.setdefault("badge", "AW")
-    m.setdefault("description", f"{m['name']} - custom effect by Waveformer.")
+    # Defaults name nobody: the badge is the author's registered prefix (or
+    # XX for a build without an author), the description just the name.
+    if "badge" not in m:
+        entry = (author_prefix_table().get(m["author"].lower())
+                 if isinstance(m.get("author"), str) else None)
+        m["badge"] = entry[0] if entry else PLAYGROUND_PREFIX
+    m.setdefault("description", f"{m['name']}, a DIY effect.")
     if problems:
         die("; ".join(problems))
 
@@ -996,6 +1120,195 @@ def load_manifest(path: Path) -> dict:
     return m
 
 
+# "models": one manifest, one file per pedal model. The list names the
+# models; the FIRST one is the model the manifest's "id" is written for, so
+# the id's top byte names a group there (for example 07, SFX, on the
+# MS-70CDR+). For every other model the build looks that group's NAME up in
+# the model's own table and puts that model's number for it in the id's top
+# byte; the rest of the id stays the same. A model without a group of that
+# name needs "per_model": {"<model>": {"group": "<a group it has>"}}; without
+# it the build refuses (it never picks a group itself). "per_model" may also
+# give a model its own "filename", "description" or "target". Each model's
+# files go to build/<model>/.
+PER_MODEL_KEYS = ("group", "filename", "description", "target")
+
+
+def expand_models(raw: dict) -> list:
+    """[(model, manifest)] for a manifest with a "models" list: one
+    single-model manifest per model, in the list's order, each then checked
+    by load_manifest like any manifest. [] for a manifest without the key.
+    Raises ValueError with every problem found."""
+    if "models" not in raw:
+        if "per_model" in raw:
+            raise ValueError('"per_model" needs a "models" list')
+        return []
+    from model_groups import MODEL_GROUP_NAMES
+    problems = []
+    models = raw["models"]
+    if (not isinstance(models, list) or not models
+            or not all(isinstance(x, str) for x in models)):
+        raise ValueError('"models" must be a list of model names, e.g. '
+                         '["ms-70cdr+", "ms-60b+", "ms-80ir+"]')
+    models = [x.lower() for x in models]
+    for x in models:
+        if x not in MODEL_GROUP_NAMES:
+            problems.append(f"unknown model {x!r} in \"models\" (known: "
+                            f"{sorted(MODEL_GROUP_NAMES)})")
+    if len(set(models)) != len(models):
+        problems.append('"models" names a model twice')
+    if "model" in raw:
+        problems.append('"model" and "models" do not go together: list '
+                        'every model in "models"')
+    if "target" in raw:
+        problems.append('"target" and "models" do not go together: give a '
+                        'model its own target in "per_model"')
+    per = raw.get("per_model", {})
+    if not isinstance(per, dict):
+        problems.append('"per_model" must map a model name to its settings')
+        per = {}
+    per = {str(k).lower(): v for k, v in per.items()}
+    for x, settings in per.items():
+        if x not in models:
+            problems.append(f'"per_model" names {x!r}, which is not in '
+                            f'"models"')
+        elif not isinstance(settings, dict):
+            problems.append(f'"per_model" {x!r} must be an object')
+        else:
+            for k in settings:
+                if k not in PER_MODEL_KEYS:
+                    problems.append(f'"per_model" {x!r}: {k!r} cannot be '
+                                    f'set per model (only '
+                                    f'{", ".join(PER_MODEL_KEYS)})')
+    eid_text = raw.get("id")
+    if not (isinstance(eid_text, str)
+            and re.fullmatch(r"[0-9a-fA-F]{8}", eid_text)):
+        problems.append(f"id {eid_text!r} must be 8 hex digits")
+    if problems:
+        raise ValueError("; ".join(problems))
+
+    eid = int(eid_text, 16)
+    base = models[0]
+    base_name = MODEL_GROUP_NAMES[base].get(eid >> 24)
+    if base_name is None:
+        raise ValueError(
+            f"the id's top byte {eid >> 24:02x} is not a group on the "
+            f"{base}, the first model in \"models\" (its groups: "
+            f"{sorted(MODEL_GROUP_NAMES[base].items())})")
+    if "group" in per.get(base, {}):
+        raise ValueError(
+            f'"per_model" {base!r} sets a group, but the id gives the first '
+            f"model's group ({base_name})")
+    out = []
+    for x in models:
+        settings = per.get(x, {})
+        want = settings.get("group", base_name)
+        if not isinstance(want, str):
+            raise ValueError(f'"per_model" {x!r}: group must be a name, '
+                             f'e.g. "TOOL"')
+        found = [n for n, nm in MODEL_GROUP_NAMES[x].items()
+                 if nm == want.upper()]
+        if not found:
+            raise ValueError(
+                f"the {x} has no group named {want.upper()} (its groups: "
+                f"{', '.join(MODEL_GROUP_NAMES[x][n] for n in sorted(MODEL_GROUP_NAMES[x]))}); "
+                f"name one for it: \"per_model\": {{\"{x}\": {{\"group\": "
+                f"\"...\"}}}}")
+        m = json.loads(json.dumps(raw))
+        m.pop("models")
+        m.pop("per_model", None)
+        m["model"] = x
+        m["id"] = f"{(found[0] << 24) | (eid & 0xFFFFFF):08x}"
+        for k in ("filename", "description", "target"):
+            if k in settings:
+                m[k] = settings[k]
+        out.append((x, m))
+    return out
+
+
+def selftest() -> int:
+    """Offline checks of expand_models (no compiler, no pedal)."""
+    fails = []
+
+    def check(label, ok):
+        print(f"{'ok  ' if ok else 'FAIL'}  {label}")
+        if not ok:
+            fails.append(label)
+
+    def refused(raw, word):
+        try:
+            expand_models(raw)
+        except ValueError as e:
+            return word in str(e)
+        return False
+
+    gain = {"name": "DIY Gain", "filename": "XXGAIN", "id": "07001000",
+            "kernel": "gain.c", "params": []}
+    check("no \"models\": nothing to expand", expand_models(gain) == [])
+    three = dict(gain, models=["ms-70cdr+", "ms-60b+", "ms-80ir+"],
+                 per_model={"ms-80ir+": {"group": "TOOL",
+                                         "filename": "XXGAIN80"}})
+    got = {x: m for x, m in expand_models(three)}
+    check("three models, in order",
+          [x for x, _ in expand_models(three)]
+          == ["ms-70cdr+", "ms-60b+", "ms-80ir+"])
+    check("MS-70CDR+ keeps the id 07001000",
+          got["ms-70cdr+"]["id"] == "07001000")
+    check("MS-60B+ SFX is group 9: 09001000",
+          got["ms-60b+"]["id"] == "09001000")
+    check("MS-80IR+ TOOL is group 6: 06001000, its own filename",
+          got["ms-80ir+"]["id"] == "06001000"
+          and got["ms-80ir+"]["filename"] == "XXGAIN80"
+          and got["ms-60b+"]["filename"] == "XXGAIN")
+    check("each manifest names its model, no models/per_model left",
+          all(m["model"] == x and "models" not in m and "per_model" not in m
+              for x, m in got.items()))
+    check("the input manifest is not changed",
+          three["per_model"]["ms-80ir+"]["group"] == "TOOL"
+          and "model" not in three)
+    check("MS-50G+ from an MS-70CDR+ id: same id",
+          dict(expand_models(dict(gain, models=["ms-70cdr+", "ms-50g+"])))
+          ["ms-50g+"]["id"] == "07001000")
+    check("SFX on the MS-80IR+ without a per_model group: refused",
+          refused(dict(gain, models=["ms-70cdr+", "ms-80ir+"]),
+                  "has no group named SFX"))
+    check("a group the model lacks, named per model: refused",
+          refused(dict(gain, models=["ms-70cdr+", "ms-80ir+"],
+                       per_model={"ms-80ir+": {"group": "REVERB"}}),
+                  "has no group named REVERB"))
+    check("a group for the first model: refused",
+          refused(dict(gain, models=["ms-70cdr+"],
+                       per_model={"ms-70cdr+": {"group": "SFX"}}),
+                  "the id gives the first model's group"))
+    check("an id whose top byte is no group on the first model: refused",
+          refused(dict(gain, id="05001000", models=["ms-70cdr+"]),
+                  "is not a group on the ms-70cdr+"))
+    check("\"model\" beside \"models\": refused",
+          refused(dict(gain, model="ms-60b+", models=["ms-60b+"]),
+                  "do not go together"))
+    check("\"target\" beside \"models\": refused",
+          refused(dict(gain, target="0x0090", models=["ms-60b+"]),
+                  "per_model"))
+    check("an unknown model: refused",
+          refused(dict(gain, models=["ms-70cdr+", "ms-200d+"]),
+                  "unknown model"))
+    check("a model twice: refused",
+          refused(dict(gain, models=["ms-60b+", "MS-60B+"]), "twice"))
+    check("per_model for a model not listed: refused",
+          refused(dict(gain, models=["ms-70cdr+"],
+                       per_model={"ms-60b+": {}}), "not in"))
+    check("per_model sets the id: refused",
+          refused(dict(gain, models=["ms-70cdr+", "ms-60b+"],
+                       per_model={"ms-60b+": {"id": "09001001"}}),
+                  "cannot be set per model"))
+    check("per_model without models: refused",
+          refused(dict(gain, per_model={}), "needs a \"models\" list"))
+    check("an empty models list: refused",
+          refused(dict(gain, models=[]), "must be a list"))
+    print(f"selftest: FAIL ({len(fails)} cases)" if fails
+          else "selftest: PASS")
+    return 1 if fails else 0
+
+
 def macro_name(pname: str) -> str:
     return "SH_PARAM_" + re.sub(r"[^A-Za-z0-9]", "_", pname).upper()
 
@@ -1005,9 +1318,8 @@ def macro_name(pname: str) -> str:
 # --------------------------------------------------------------------------
 
 def gen_params_header(m: dict) -> str:
-    import zd2_cleanroom
-    audio_fn = (load_scaffold_anchors().AUDIO_FN if m["scaffold"] == "bitcrush"
-                else f"Fx_SFX_{m['sym']}")
+    import zd2_scaffold
+    audio_fn = f"Fx_SFX_{m['sym']}"
     lines = [
         "/* generated by tools/zd2_make_effect.py; do not edit.",
         f" * effect: {m['name']} (id {m['id']})",
@@ -1056,7 +1368,7 @@ def gen_params_header(m: dict) -> str:
         " * slots beyond SH_CTX_EFF must verify it and fail closed to exact",
         " * pass-through: during chain edits the audio fn can run against a",
         " * not-yet-initialized instance. */",
-        f"#define SH_STATE_GUARD       0x{zd2_cleanroom.STATE_GUARD:08x}u",
+        f"#define SH_STATE_GUARD       0x{zd2_scaffold.STATE_GUARD:08x}u",
         f"#define SH_STATE_GUARD_WORD  {m['state_bytes'] // 4}",
         "",
     ] if m["scaffold"] == "cleanroom" and m["state_bytes"] > 0 else []) + [
@@ -1165,11 +1477,9 @@ def param_default_coeff(p: dict) -> float:
 
 
 def gen_coe_words(m: dict) -> str:
-    # cleanroom _Coe is 16 words (the 12-param maximum); the bitcrush
-    # scaffold keeps the stock 12-word table its transform rewrites in place.
-    import zd2_cleanroom
-    n_words = (zd2_cleanroom.COE_WORDS if m["scaffold"] == "cleanroom"
-               else 12)
+    # the scaffold's _Coe is 16 words
+    import zd2_scaffold
+    n_words = zd2_scaffold.COE_WORDS
     coe = [0] * n_words
     for p in m["params"]:
         coe[p["slot"]] = f32_hex(param_default_coeff(p))
@@ -1233,7 +1543,7 @@ def gen_handlers(m: dict) -> str:
 
 def handler_landmarks(p: dict) -> tuple:
     """dis6x-normalized landmark instructions for one generated handler
-    (direct/smooth/curve variant), shared by both verifiers."""
+    (direct/smooth/curve variant), used by verify_cleanroom."""
     if p.get("curve") == "stock_vol":
         frags = (f"MVK.L2 {p['index']},B4",
                  "INTSP.L1 A4,A7", "CMPLT.L1 A4,A8,A0",
@@ -1260,71 +1570,6 @@ def handler_landmarks(p: dict) -> tuple:
             f"STW.D1T1 A0,*+A6[{p['slot']}]",
             "CALLP.S2 __call_stub", "INTSP.L1 A4,A0",
             "MPYSP.M1 A0,A3,A0", "BNOP.S2X A1,4")
-
-
-def transform_scaffold(m: dict, scaffold_asm: str) -> str:
-    anch = load_scaffold_anchors()
-    lines = scaffold_asm.split("\n")
-
-    # 1. .audio -> .ref (the C kernel object defines the audio fn)
-    start = lines.index('\t.sect ".audio"')
-    end = lines.index('\t.sect ".text"')
-    assert start < end, "unexpected section order"
-    lines[start:end] = [
-        f"\t.ref {anch.AUDIO_FN}\t\t; audio fn comes from the C kernel object"]
-
-    # 2. param table: replace the 5 stock user entries (entry 2 'Bit' ..
-    #    end of table) with the generated ones
-    i0 = lines.index(anch.TABLE_ENTRY2_FIRST_WORD)
-    i1 = i0
-    while not lines[i1].lstrip().startswith(".dwendtag"):
-        i1 += 1
-        assert i1 - i0 < 120, "param table end not found"
-    lines[i0:i1] = gen_table_entries(m).split("\n")
-
-    s = "\n".join(lines)
-
-    # 3. Dll entry count 7 -> 2 + N
-    n_entries = 2 + len(m["params"])
-    assert s.count(anch.DLL_COUNT_OLD) == 1, \
-        "Dll entry-count site not found once"
-    s = s.replace(anch.DLL_COUNT_OLD,
-                  f"           MVK.L1        {n_entries},A0\t\t"
-                  f"; {n_entries} param-table entries (generated)\n")
-
-    # 4. remove init's stock edit-handler calls: the host param-value store
-    #    is unseeded at init time, so these would clobber the ROM defaults
-    #    (hardware-proven the hard way)
-    assert s.count(anch.INIT_EDIT_CALLS) == 1, \
-        "init edit-call block not found once"
-    s = s.replace(anch.INIT_EDIT_CALLS,
-                  "           ; five stock edit-handler CALLPs removed:"
-                  " ROM _Coe defaults must survive init\n")
-
-    # 5. widen init's first state memset to cover state_bytes
-    sb = m["state_bytes"]
-    if sb > 8:
-        assert s.count(anch.MEMSET_OLD) == 1, \
-            "init memset site not found once"
-        s = s.replace(anch.MEMSET_OLD,
-                      "           MV.L1         A0,A4\n"
-                      f"           MVK.S1        {sb},A6\t\t"
-                      f"; zero {sb} B of state (manifest state_bytes)\n")
-
-    # 6. rewrite the ROM coefficient defaults
-    lines = s.split("\n")
-    ci = lines.index(f"_{anch.AUDIO_FN}_Coe:")
-    for j in range(12):
-        assert re.fullmatch(r" {11}\.word 0x[0-9a-f]{8}", lines[ci + 1 + j]), \
-            f"_Coe word {j} not where expected"
-    lines[ci + 1: ci + 13] = gen_coe_words(m).split("\n")
-    s = "\n".join(lines)
-
-    # 7. splice the generated edit handlers at the end of .text
-    lines = s.split("\n")
-    cpos = lines.index('\t.sect ".const"')
-    lines[cpos:cpos] = gen_handlers(m).split("\n")
-    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------
@@ -1369,202 +1614,13 @@ def norm(lines) -> list:
     return out
 
 
-def cancel_mvk_reresolution(removed: Counter, added: Counter) -> list:
-    """Linker layout shifts re-resolve some MVK/MVKL/MVKH immediates that
-    patch_asm baked in as constants. Cancel removed/added pairs that are the
-    same instruction modulo the immediate; report what was cancelled."""
-    cancelled = []
-    pat = re.compile(r"^(\|\| )?(MVKL?H?\.S[12X]+) (0x[0-9a-f]+|\d+),(\S+)$")
-    for r in list(removed):
-        mr = pat.match(r)
-        if not mr:
-            continue
-        for a in list(added):
-            if added[a] <= 0 or removed[r] <= 0:
-                continue
-            ma = pat.match(a)
-            if (ma and ma.group(1) == mr.group(1)
-                    and ma.group(2) == mr.group(2)
-                    and ma.group(4) == mr.group(4)):
-                n = min(removed[r], added[a])
-                removed[r] -= n
-                added[a] -= n
-                cancelled.append(f"{r}  ->  {a}  (x{n})")
-                if removed[r] <= 0:
-                    break
-    return cancelled
-
-
-def verify(m: dict, builddir: Path, report: list) -> None:
-    from elftools.elf.elffile import ELFFile
-    anch = load_scaffold_anchors()
-
-    base_p = SCAFFOLD_DIR / "BITCRUSH.out"
-    built_p = builddir / f"{m['filename']}.out"
-    base = ELFFile(open(base_p, "rb"))
-    built = ELFFile(open(built_p, "rb"))
-
-    def dynsyms(e):
-        d = e.get_section_by_name(".dynsym")
-        return {s.name: s["st_value"] for s in d.iter_symbols() if s.name}
-
-    db, dm = dynsyms(base), dynsyms(built)
-
-    # --- dynsym: exactly the generated handlers appear; the 6 stock symbols
-    # whose only references were removed (table w7/w9, init CALLPs) drop out
-    # of .dynsym, which is fine: the loader does no name lookups (census).
-    # Their code stays in .text (the stream diff below proves it).
-    new_syms = set(dm) - set(db)
-    want_new = {f"Aw_P{p['index']}_edit" for p in m["params"]}
-    assert new_syms == want_new, f"unexpected new dynsyms: {new_syms ^ want_new}"
-    want_lost = {f"{anch.AUDIO_FN}_Bit_edit", f"{anch.AUDIO_FN}_SampleDiv_edit",
-                 f"{anch.AUDIO_FN}_Tone_edit", f"{anch.AUDIO_FN}_Bal_edit",
-                 f"{anch.AUDIO_FN}_Out_Lv", anch.GETSTRING_SYM}
-    lost = set(db) - set(dm)
-    assert lost == want_lost, f"unexpected dynsym loss: {lost ^ want_lost}"
-    # The scaffold's Dll entry symbol is absent from .dynsym in every
-    # rebuild (the loader enters via e_entry); find it in .symtab instead.
-    symtab = {s.name: s["st_value"]
-              for s in built.get_section_by_name(".symtab").iter_symbols()
-              if s.name}
-    assert built.header["e_entry"] == symtab["Dll_BitCrush"], "e_entry mismatch"
-    assert dm[anch.AUDIO_FN] == AUDIO_ADDR, ".audio fn not at 0x7800"
-    report.append(f"dynsym: +{len(want_new)} generated handlers; "
-                  f"e_entry=Dll_BitCrush @ {symtab['Dll_BitCrush']:#x}")
-
-    # --- relocation census: loader contract
-    bad = []
-    reloc_count = 0
-    for sec in built.iter_sections():
-        if sec["sh_type"] == "SHT_RELA" and sec["sh_size"]:
-            for r in sec.iter_relocations():
-                reloc_count += 1
-                if r["r_info_type"] not in OK_RELOC_TYPES:
-                    bad.append((sec.name, hex(r["r_offset"]),
-                                r["r_info_type"]))
-    assert not bad, f"relocs outside the loader contract: {bad}"
-    report.append(f"relocs: {reloc_count}, all ABS32/ABS_L16/ABS_H16")
-
-    # --- param table structural check against the manifest
-    const = built.get_section_by_name(".const").data()
-    n_entries = 2 + len(m["params"])
-    base_const = base.get_section_by_name(".const").data()
-    # entries 0+1 (OnOff + descriptor) byte-identical to stock scaffold
-    assert const[:0x70] == base_const[:0x70], "entries 0/1 changed!"
-    for p in m["params"]:
-        e = struct.unpack("<14I", const[p["index"] * 0x38:
-                                        p["index"] * 0x38 + 0x38])
-        want_name = struct.unpack(
-            "<3I", p["name"].encode().ljust(12, b"\0"))
-        assert e[0:3] == want_name, f"{p['name']}: packed name wrong"
-        assert e[3] == p["max"] and e[4] == p["default"] and e[5] == p["max"]
-        assert e[7] == dm[f"Aw_P{p['index']}_edit"], \
-            f"{p['name']}: handler pointer wrong"
-        want_w12, want_w13 = param_table_flags(m, p)
-        assert e[12] == want_w12, f"{p['name']}: w12 {e[12]:#x} != {want_w12:#x}"
-        assert e[13] == want_w13, f"{p['name']}: w13 {e[13]:#x} != {want_w13:#x}"
-        assert e[6] == e[8] == e[9] == e[10] == e[11] == 0
-    # descriptor entry w7/w8 still point at init + audio fn
-    desc = struct.unpack("<14I", const[0x38:0x70])
-    assert desc[7] == dm[f"{anch.AUDIO_FN}_init"], "descriptor init ptr wrong"
-    assert desc[8] == AUDIO_ADDR, "descriptor audio ptr wrong"
-    report.append(f"param table: {n_entries} entries match the manifest; "
-                  "end marker on last param; entries 0/1 stock")
-
-    # --- ROM coefficient defaults
-    coe_off = dm[f"_{anch.AUDIO_FN}_Coe"] - 0x80000000
-    coe = struct.unpack("<12I", const[coe_off:coe_off + 48])
-    for p in m["params"]:
-        want = f32_hex(param_default_coeff(p))
-        assert coe[p["slot"]] == want, \
-            f"_Coe[{p['slot']}] = {coe[p['slot']]:#x}, want {want:#x}"
-    for i in (0, 1, 2, 4):
-        if i not in {p["slot"] for p in m["params"]}:
-            assert coe[i] == 0, f"_Coe[{i}] must stay 0"
-    report.append("_Coe: defaults match manifest (default/max as float32)")
-
-    # --- .text instruction stream: only the expected changes
-    sb_stream = norm(dis_sections(base_p)[".text"])
-    sm_all = norm(dis_sections(built_p)[".text"])
-    first_handler = f"Aw_P{m['params'][0]['index']}_edit:"
-    hidx = sm_all.index(first_handler)
-    core, handlers = sm_all[:hidx], sm_all[hidx:]
-
-    removed = Counter(sb_stream) - Counter(core)
-    added = Counter(core) - Counter(sb_stream)
-    expect_removed = Counter(load_scaffold_anchors().INIT_REMOVED_NORM)
-    expect_removed["MVK.L1 7,A0"] += 1
-    expect_added = Counter([f"MVK.L1 {2 + len(m['params'])},A0"])
-    if m["state_bytes"] > 8:
-        expect_removed["MVK.L1 8,A6"] += 1
-        expect_added[f"MVK.S1 0x{m['state_bytes']:04x},A6"] += 1
-    for k in list(expect_removed):
-        n = min(removed[k], expect_removed[k])
-        removed[k] -= n
-        expect_removed[k] -= n
-    for k in list(expect_added):
-        n = min(added[k], expect_added[k])
-        added[k] -= n
-        expect_added[k] -= n
-    expect_removed += Counter()
-    expect_added += Counter()
-    assert not expect_removed, f"expected removals absent: {expect_removed}"
-    assert not expect_added, f"expected additions absent: {expect_added}"
-    cancelled = cancel_mvk_reresolution(removed, added)
-    removed += Counter()
-    added += Counter()
-    for c in (removed, added):
-        for k in list(c):
-            if k in ("NOP", "|| NOP") or re.fullmatch(r"NOP \d", k):
-                assert c[k] <= 8, f"NOP drift too large: {k} x{c[k]}"
-                del c[k]
-    assert not removed and not added, (
-        f"unexpected .text stream diff:\n  removed: {dict(removed)}"
-        f"\n  added: {dict(added)}\n  cancelled pairs: {cancelled}")
-    report.append(f".text: stock stream preserved; init edit-calls removed; "
-                  f"{len(cancelled)} MVK immediates re-resolved by layout "
-                  f"shift; generated handlers appended")
-
-    # --- generated handlers: every instruction accounted for by the template
-    (builddir / f"{m['filename']}.handlers.dis").write_text(
-        "\n".join(handlers) + "\n")
-    for p in m["params"]:
-        lbl = f"Aw_P{p['index']}_edit:"
-        i = handlers.index(lbl)
-        block = "\n".join(handlers[i:i + (50 if p.get("curve") else 26)])
-        for frag in handler_landmarks(p):
-            assert frag in block, \
-                f"handler {lbl} missing '{frag}':\n{block}"
-    report.append(f"handlers: {len(m['params'])} generated "
-                  f"({sum(1 for p in m['params'] if p['smooth_hex']) or 'no'}"
-                  " host-smoothed), template instructions verified in the "
-                  "linked binary")
-
-    # --- .audio SAFE-DSP checks
-    a = built.get_section_by_name(".audio")
-    assert a["sh_addr"] == AUDIO_ADDR, ".audio not at 0x7800"
-    assert a["sh_size"] <= AUDIO_MAX_BYTES, \
-        f".audio {a['sh_size']} B exceeds stock max {AUDIO_MAX_BYTES}"
-    audio = dis_sections(built_p).get(".audio", [])
-    body = "\n".join(audio)
-    (builddir / f"{m['filename']}.audio.dis").write_text(body + "\n")
-    assert "B15" not in body, ".audio uses the stack (B15); unproven, ban"
-    for reg in CALLEE_SAVED:
-        assert not re.search(rf"\b{reg}\b", body), \
-            f".audio touches callee-saved {reg}"
-    calls = [l for l in audio if "CALL" in l]
-    assert not calls, f".audio makes calls: {calls}"
-    report.append(f".audio: {a['sh_size']} B at 0x7800 (max {AUDIO_MAX_BYTES});"
-                  " SAFE-DSP ok (leaf, no stack, no callee-saved regs)")
-
-
 def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
     """Verifier for 'scaffold': 'cleanroom' builds: the whole
     blob is generated, so instead of diffing against a baseline it checks
     every structure against the manifest + docs/zd2-abi.md contract."""
     import io
     from elftools.elf.elffile import ELFFile
-    import zd2_cleanroom as cr
+    import zd2_scaffold as cr
     import zoomzt2
 
     s = m["sym"]
@@ -1761,8 +1817,8 @@ def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
         "__call_stub": ["B.S2 B31", "ADDKPC.S2"],
     }
     if m["state_bytes"] > 0:
-        import zd2_cleanroom
-        g = zd2_cleanroom.STATE_GUARD
+        import zd2_scaffold
+        g = zd2_scaffold.STATE_GUARD
         sb = m["state_bytes"]
         # guard write (MVKL/MVKH halves as dis6x renders them). For a guard word
         # beyond 31 the scaffold forms the address explicitly (STW *+base[ucst5]
@@ -1927,7 +1983,7 @@ def finalize_container(m: dict, builddir: Path, report: list) -> Path:
     config["TXJ1"]["length"] = len(desc) + 1
 
     # The template's container ICON is a blank placeholder; put the frame
-    # make_icon drew into the ZIC there (it runs first), matched by section
+    # make_icon wrote into the ZIC there (it runs first), matched by section
     # size, or leave it blank if no ZIC frame matches.
     if m["scaffold"] == "cleanroom":
         import convert_zic
@@ -1939,7 +1995,8 @@ def finalize_container(m: dict, builddir: Path, report: list) -> Path:
                       if ic.bytes == ilen), None)
         config["ICON"]["data"] = frame if frame is not None else bytes(ilen)
         report.append("container ICON: "
-                      + ("the drawn ZIC frame placed" if frame is not None
+                      + (f"the ZIC's {ilen} B frame placed"
+                         if frame is not None
                          else f"left blank, {ilen} B (no size match)"))
 
     # Optional INFO chunk leading-word override (manifest "info_word0").
@@ -1999,16 +2056,31 @@ def finalize_container(m: dict, builddir: Path, report: list) -> Path:
     # exactly to the trailer). The installer refuses uploads that fail this;
     # failing the build here catches a regression at the desk instead.
     import zd2_from_scratch
-    zd2_from_scratch.verify_envelope(dst.read_bytes())
+    # The file must also carry its model's target word, category name and
+    # @122 bytes: a file for the MS-80IR+ that says 0x0090 fails the build
+    # here, and so does an MS-60B+ file whose @122 tag the pack lost.
+    warns = zd2_from_scratch.verify_envelope(dst.read_bytes(), m["model"],
+                                             m.get("target"))
+    raw = dst.read_bytes()
     report.append(f"container: id 0x{m['id']}, name '{m['name']}', "
                   f"{len(m['params'])}-param PRME/PRMJ, TXE1/TXJ1 set, "
                   f"CRC 0x{config['checksum']:08x}, envelope invariants OK")
+    for w in warns:
+        print(f"   WARNING: {w}")
+        report.append(f"WARNING: {w}")
+    report.append(
+        f"model: built for the {m['model']}, target "
+        f"0x{int.from_bytes(raw[12:16], 'little'):04x}, category "
+        f"'{raw[111:122].split(bytes(1), 1)[0].decode('ascii')}', "
+        f"@122 {raw[122:125].hex()}")
     return dst
 
 
 def make_icon(m: dict, builddir: Path, report: list) -> Path:
-    """Fresh 1-bit icon frames (all pixels drawn here) in a ZIC built from
-    scratch (the standard two-frame DIY geometry, tools/zd2_from_scratch.py)."""
+    """1-bit icon frames in a ZIC built from scratch (the standard two-frame
+    DIY geometry, tools/zd2_from_scratch.py): the manifest's icon_frames
+    PNGs when it lists them, else frames drawn here (border, display
+    words, badge)."""
     from PIL import Image, ImageDraw
     import zd2_from_scratch
 
@@ -2021,6 +2093,39 @@ def make_icon(m: dict, builddir: Path, report: list) -> Path:
 
     frames = sorted(builddir.glob("icon_*.png"))
     assert frames, "convert_zic produced no frames"
+    own = m.get("icon_frame_paths")
+    if own:
+        # The author's frames (load_manifest checked count, format and
+        # sizes): transparency flattened over white, then a hard threshold
+        # at mid-grey, so the frame the pedal shows is exactly the PNG's
+        # dark pixels. No border, name or badge is added.
+        assert len(own) == len(frames), (len(own), len(frames))
+        for p, src in zip(frames, own):
+            size = Image.open(p).size
+            with Image.open(src) as im:
+                rgba = im.convert("RGBA")
+            flat = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            flat.alpha_composite(rgba)
+            img = flat.convert("L").point(lambda v: 255 if v >= 128 else 0)
+            assert img.size == size, (src, img.size, size)
+            img.convert("1").save(p)
+        run([PY, ROOT / "zoom-zt2" / "convert_zic.py", "-r", "-p", "icon",
+             zic.name], cwd=builddir)
+        polarity = "light"
+        if m["icon_invert"]:
+            # The flag word follows the frame entries; the re-import above
+            # writes it as zero, so it is set afterwards.
+            raw = bytearray(zic.read_bytes())
+            assert raw[16:18] == b"\0\0", raw[16:18].hex()
+            raw[16] = 1
+            zic.write_bytes(bytes(raw))
+            polarity = "dark (icon_invert, flag @16 = 1)"
+        zd2_from_scratch.verify_zic(zic.read_bytes())
+        names = ", ".join(Path(s).name for s in own)
+        report.append(f"icon: {len(frames)} frames from the manifest's "
+                      f"icon_frames ({names}), thresholded to 1 bit, "
+                      f"{polarity}, structure invariants OK")
+        return zic
     for p in frames:
         w, h = Image.open(p).size
         img = Image.new("L", (w, h), 255)
@@ -2058,16 +2163,47 @@ def main() -> None:
     ap = argparse.ArgumentParser(
         description="Build a ZD2 effect from a C kernel + manifest "
                     "(pedal-safe, local only)")
-    ap.add_argument("manifest", type=Path)
+    ap.add_argument("manifest", type=Path, nargs="?")
+    ap.add_argument("--selftest", action="store_true",
+                    help="offline checks of the \"models\" expansion")
     args = ap.parse_args()
+    if args.selftest:
+        sys.exit(selftest())
+    if args.manifest is None:
+        ap.error("give a manifest.json")
 
     mpath = args.manifest.resolve()
-    m = load_manifest(mpath)
+    raw = json.loads(mpath.read_text())
+    try:
+        expanded = expand_models(raw)
+    except ValueError as e:
+        die(f"models: {e}")
+    # Every model's manifest is checked before anything is built.
+    if expanded:
+        builds = [(mpath.parent / "build" / x, load_manifest(mpath, md))
+                  for x, md in expanded]
+    else:
+        builds = [(mpath.parent / "build", load_manifest(mpath, raw))]
+    if (mpath.parent / "build").exists():
+        shutil.rmtree(mpath.parent / "build")
+    for builddir, m in builds:
+        if expanded:
+            print(f"\n######## {m['model']}: {m['filename']}.ZD2, "
+                  f"id 0x{m['id']} ########")
+        build_effect(m, mpath, builddir)
+    if expanded:
+        print("\n== all models built ==")
+        for builddir, m in builds:
+            print(f"   {m['model']:10s} 0x{m['id']}  "
+                  f"{builddir.relative_to(mpath.parent).as_posix()}/"
+                  f"{m['filename']}.ZD2")
+
+
+def build_effect(m: dict, mpath: Path, builddir: Path) -> None:
+    """Build one checked manifest `m` (from `mpath`) into `builddir`."""
     effect_dir = mpath.parent
-    builddir = effect_dir / "build"
-    if builddir.exists():
-        shutil.rmtree(builddir)
-    builddir.mkdir()
+    builddir.mkdir(parents=True)
+    rel = builddir.relative_to(effect_dir).as_posix()
 
     name, fname = m["name"], m["filename"]
     print(f"== zd2_make_effect: {name} (0x{m['id']}, {fname}.ZD2) ==")
@@ -2078,25 +2214,13 @@ def main() -> None:
     report = []
     cleanroom = m["scaffold"] == "cleanroom"
     if not cleanroom:
-        # The bitcrush scaffold transforms a stock Zoom effect binary. Its
-        # anchors and baseline are Zoom-derived and not part of this
-        # repository, so the path fails closed here.
-        sys.exit('scaffold "bitcrush" is not supported in this repository '
-                 '(it transforms a stock Zoom effect, and its Zoom-derived '
-                 'anchors are not included); use "scaffold": "cleanroom"')
+        # load_manifest already refuses any other scaffold; this is the
+        # second lock on the same door.
+        sys.exit('"scaffold" must be "cleanroom"')
 
-    if cleanroom:
-        print("== 1. clean-room scaffold ==")
-        import zd2_cleanroom
-        (builddir / "ZD2.cmd").write_text(zd2_cleanroom.ZD2_CMD)
-    else:
-        print("== 1. baseline scaffold ==")
-        if not ((SCAFFOLD_DIR / "BITCRUSH.asm").exists()
-                and (SCAFFOLD_DIR / "BITCRUSH.out").exists()):
-            run(["bash", SCAFFOLD_DIR / "rebuild.sh"])
-        else:
-            print("   (reusing the verified BITCRUSH baseline)")
-        shutil.copy(SCAFFOLD_DIR / "ZD2.cmd", builddir / "ZD2.cmd")
+    print("== 1. clean-room scaffold ==")
+    import zd2_scaffold
+    (builddir / "ZD2.cmd").write_text(zd2_scaffold.ZD2_CMD)
 
     print("== 2. generate sh_params.h + compile the kernel ==")
     (builddir / "sh_params.h").write_text(gen_params_header(m))
@@ -2127,19 +2251,11 @@ def main() -> None:
         + ["-c", kernel, f"--output_file={builddir / 'kernel_c.obj'}"],
         cwd=builddir)
 
-    if cleanroom:
-        print("== 3. generate the clean-room asm ==")
-        import zd2_cleanroom
-        (builddir / f"{fname}.asm").write_text(
-            zd2_cleanroom.gen_cleanroom_asm(
-                m, gen_handlers(m), gen_table_entries(m), gen_coe_words(m)))
-        entry, soname = f"Dll_{m['sym']}", f"ZDL_SFX_{m['sym']}.out"
-    else:
-        print("== 3. transform the scaffold asm ==")
-        scaffold = (SCAFFOLD_DIR / "BITCRUSH.asm").read_text()
-        (builddir / f"{fname}.asm").write_text(transform_scaffold(m, scaffold))
-        print("   all anchors matched exactly once")
-        entry, soname = "Dll_BitCrush", "ZDL_SFX_BitCrush.out"
+    print("== 3. generate the clean-room asm ==")
+    (builddir / f"{fname}.asm").write_text(
+        zd2_scaffold.gen_cleanroom_asm(
+            m, gen_handlers(m), gen_table_entries(m), gen_coe_words(m)))
+    entry, soname = f"Dll_{m['sym']}", f"ZDL_SFX_{m['sym']}.out"
 
     print("== 4. assemble + link + pack (from-scratch container) ==")
     # The container the blob gets packed into is synthesized from scratch:
@@ -2150,7 +2266,8 @@ def main() -> None:
     template = builddir / f"{fname}_template.ZD2"
     template.write_bytes(zd2_from_scratch.build_template(
         name=m["name"], eid=int(m["id"], 16),
-        version=m.get("version", "1.00")))
+        version=m.get("version", "1.00"), model=m["model"],
+        target=m.get("target")))
     # --no-strip here: the verify stages want symbol-rich intermediates;
     # the SHIPPED container is stripped once, in finalize_container
     # (manifest "strip", default true).
@@ -2161,15 +2278,30 @@ def main() -> None:
         # Git Bash needs forward-slash (C:/...) paths, not Windows backslashes.
         bash_args = [a.as_posix() if isinstance(a, Path) else a
                      for a in bash_args]
+    # The TI root this builder found, so the script links with the same TI
+    # tools the builder compiled with (the script itself only knows
+    # ZOOM_TI_CGT and the macOS default, not the probe).
+    bash_args.append("--ti-cgt=" + TI.parent.as_posix())
     run([_bash(), *bash_args])
 
     print("== 5. verify ==")
-    if cleanroom:
-        verify_cleanroom(m, builddir, report)
-    else:
-        verify(m, builddir, report)
+    verify_cleanroom(m, builddir, report)
     for line in report:
         print(f"   OK  {line}")
+
+    # 5b. the per-effect LOAD LIMIT (tools/load_limit.py): a loaded image of
+    # 80,512 B runs, 81,448 B FREEZES the pedal when a patch with it loads.
+    # The limit is on the total of the loaded sections, not the file size.
+    # Refused here at the desk instead of discovered as a freeze.
+    print("== 5b. load limit ==")
+    import load_limit
+    try:
+        ll_line, _ = load_limit.check_elf(builddir / f"{m['filename']}.out",
+                                          where=f"{m['filename']}.out")
+    except load_limit.LoadLimitError as e:
+        die(str(e))
+    print(f"   OK  {ll_line}")
+    report.append(ll_line)
 
     print("== 6. icon ==")
     n = len(report)
@@ -2191,12 +2323,12 @@ def main() -> None:
         "undecoded header fields ship zeroed, hardware-proven). "
         "MIT-shareable ONCE hardware-validated. "
         "See docs/ip-and-licensing.md.\n")
-    dis_files = (f"- `build/{fname}.text.dis`: full generated .text "
+    dis_files = (f"- `{rel}/{fname}.text.dis`: full generated .text "
                  "(review: every function in it is generated)\n")
     (builddir / "REPORT.md").write_text(
         f"# Build report: {name} (0x{m['id']})\n\n"
         f"Built by tools/zd2_make_effect.py from {mpath.name}; "
-        "scaffold: CLEAN-ROOM (tools/zd2_cleanroom.py), container "
+        "scaffold: CLEAN-ROOM (tools/zd2_scaffold.py), container "
         "synthesized from scratch (tools/zd2_from_scratch.py).\n\n"
         + "\n".join(f"- {r}" for r in report)
         + "\n\n## Parameters\n\n"
@@ -2210,8 +2342,8 @@ def main() -> None:
                if p["smooth_hex"] else "direct |")
             for p in m["params"])
         + "\n\n## Files\n\n"
-        f"- `build/{fname}.ZD2` + `build/{fname}.ZIC`: the upload pair\n"
-        f"- `build/{fname}.audio.dis`: C kernel disassembly (review)\n"
+        f"- `{rel}/{fname}.ZD2` + `{rel}/{fname}.ZIC`: the upload pair\n"
+        f"- `{rel}/{fname}.audio.dis`: C kernel disassembly (review)\n"
         + dis_files
         + "\n## Reminders\n\n"
         + sharing +
@@ -2228,7 +2360,7 @@ def main() -> None:
 
     print(f"\n== {name} ready: {builddir / (fname + '.ZD2')} ==")
     print(f"   report: {builddir / 'REPORT.md'}")
-    print("   Upload only under the safety protocol (ask-gated).")
+    print("   Install it with tools-pedal/pedal_diy.py, as SAFETY.md describes.")
 
 
 if __name__ == "__main__":

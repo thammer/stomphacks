@@ -8,7 +8,9 @@ The guarantees this script enforces:
   1. It only ever installs or uninstalls an effect BINARY and edits the
      on-pedal effect list. It never writes a patch or a memory slot, so it
      can never put a DIY effect into the boot patch (one of the two brick
-     paths in SAFETY.md).
+     paths in SAFETY.md). Before an uninstall it READS the patches: it lists
+     every saved patch that uses the effect, and refuses while the current
+     patch uses it (select a patch without it first).
   2. The other brick path, the interrupted file transfer, is closed by
      construction. The whole job runs over ONE MIDI connection in this one
      process, and every transfer goes through file_session.py: every pedal
@@ -29,7 +31,8 @@ The guarantees this script enforces:
      requires the pedal's own ACK (pedal_common.assert_autosave_off).
   7. Before any upload (install, writetest) the file's container ENVELOPE
      must satisfy the stock-corpus invariants (check_envelope): header @4
-     = 120, valid checksum, the MS Plus target bit, sections that tile
+     = 120, valid checksum, a target @12 with bit 0x0080 or 0x0200
+     set (see 7b), sections that tile
      the file exactly to the trailer, the constant-zero header bytes, a
      group byte that matches the effect ID, and a printable name and
      version. An install additionally requires the companion icon to pass
@@ -37,10 +40,19 @@ The guarantees this script enforces:
      2026-07 pedal losses violated the first invariant; nothing out of
      invariant reaches a pedal's storage again. Uninstall is exempt (it
      deletes by name), so a bad file can always be removed.
+  7b. Once the pedal has said which model it is, an upload (install,
+     writetest) is refused unless the file's target @12 has the bit that
+     every stock effect of THAT model has: 0x0200 on an MS-80IR+, 0x0080
+     on an MS-50G+, MS-60B+ or MS-70CDR+. A model with no such rule here
+     is refused. It runs before any file is sent. `--skip-model-check`
+     leaves 7's target check out without a word, turns this check into a
+     printed warning that names the flag, and changes nothing else
+     (SAFETY.md, "Installing on an untested model").
   8. Fail-closed: any parse error, any check that does not clearly pass,
      any surprise, and it refuses without touching the pedal. If a transfer
      fails mid-way it either unwinds to a verified-safe state, or prints a
-     loud DO-NOT-POWER-CYCLE banner and tells you to run `rescue`.
+     loud TRANSFER UNRESOLVED banner and tells you to run `rescue` before
+     anything else.
 
 Every failure path of the transfer engine is proven off-hardware against a
 mock pedal before any real pedal is touched: `install_selftest.py`.
@@ -50,9 +62,20 @@ Usage (from the repo root):
     .venv/bin/python3 tools-pedal/pedal_diy.py uninstall  <FILE.ZD2> [--dry-run]
     .venv/bin/python3 tools-pedal/pedal_diy.py writetest  <FILE.ZD2> [--dry-run]
     .venv/bin/python3 tools-pedal/pedal_diy.py classify    <FILE.ZD2>  # decision only, never touches the pedal
-    .venv/bin/python3 tools-pedal/pedal_diy.py rescue      [GOOD_FLST_SEQ.ZT2] [--write-back] [--remove FILE.ZD2]
+    .venv/bin/python3 tools-pedal/pedal_diy.py rescue      [GOOD_FLST_SEQ.ZT2] [--write-back] [--remove FILE.ZD2] [--expect-model MODEL]
     .venv/bin/python3 tools-pedal/pedal_diy.py --free-margin-kb 64 install <FILE.ZD2>
+    .venv/bin/python3 tools-pedal/pedal_diy.py --skip-model-check install <FILE.ZD2>
+    .venv/bin/python3 tools-pedal/pedal_diy.py install <FILE.ZD2> --expect-model MS-70CDR+
   Windows (Git Bash): .venv/Scripts/python.exe tools-pedal/pedal_diy.py ...
+
+Before an install, uninstall or writetest the tool asks the pedal which model
+it is (its MIDI identity reply) and refuses when more than one MS Plus pedal
+is connected, or when the device is not a known model. `--expect-model MODEL`
+also refuses unless the pedal is that model: use it whenever you own more than
+one, so a command meant for one pedal cannot land on another. `rescue` cannot
+ask a wedged pedal for its identity, so it always refuses when more than one
+MS Plus pedal is connected, and checks the model only when you name one with
+`--expect-model`.
 
 `--free-margin-kb N` (first, before the subcommand; install and writetest
 only) sets how much free space must remain on the pedal after the upload,
@@ -61,8 +84,16 @@ below the floor of 32 KB (UPLOAD_MARGIN_FLOOR): a smaller N is refused
 before any pedal contact. The override is printed and logged
 (FREE-MARGIN-OVERRIDE).
 
+`--skip-model-check` (the very first argument; install and writetest only)
+is for installing on a model this tool has not been used on, at your own
+risk. It turns the checks on the file's target @12 (7 and 7b) into
+warnings; every other check stays on. Read SAFETY.md, "Installing on an
+untested model", first. The override is printed and logged
+(SKIP-MODEL-CHECK). Anywhere but first, it is refused.
+
 `--dry-run` runs every safety check and prints exactly what it would do,
-without touching the pedal. `classify` is dry-run's read-only core.
+without touching the pedal (so an uninstall's dry run cannot read the
+patches; it says the real run will). `classify` is dry-run's read-only core.
 `writetest` is the effect-list-free write exercise: it uploads the DIY
 binary, reads it back byte-compared, deletes it and verifies it gone - the
 effect list is NEVER computed or written, and a name the list references is
@@ -79,13 +110,14 @@ use `uninstall` for that. Refuses up front unless FILE.ZD2 classifies as
 one of your own DIY effects. Every real run appends a line to
 tools-pedal/pedal_diy.log.
 
-Exit codes: 0 = done; 1 = classify refused; 2 = refused before touching the
-pedal; 3 = transfer failed but the pedal was verified SAFE (nothing changed;
+Exit codes: 0 = done; 1 = classify refused; 2 = refused before anything was
+written (before any pedal contact, or after reads only); 3 = transfer failed but the pedal was verified SAFE (nothing changed;
 fix the cause and retry); 4 = transfer failed AND the pedal's state could not
-be verified (the DO-NOT-POWER-CYCLE banner was printed - keep it powered and
-run `rescue`).
+be verified (the TRANSFER UNRESOLVED banner was printed - run `rescue` before
+anything else, power-cycling included).
 """
 
+import contextlib
 import datetime
 import glob
 import os
@@ -107,6 +139,12 @@ LOGFILE = os.path.join(REPO_ROOT, "tools-pedal", "pedal_diy.log")
 # parsed and floor-checked before anything else. The floor lives in
 # file_session.UPLOAD_MARGIN_FLOOR and is checked before any pedal contact.
 FREE_MARGIN_FLAG = "--free-margin-kb"
+# --skip-model-check: turns the checks on the file's target @12 into
+# warnings (guarantees 7 and 7b), for a developer installing on a model
+# this tool has not been used on. A LEADING flag (the very first argument),
+# refused anywhere else; every other check stays on.
+SKIP_MODEL_CHECK_FLAG = "--skip-model-check"
+SKIP_MODEL_CHECK_DOC = 'SAFETY.md, section "Installing on an untested model"'
 
 ID_OFF = 96            # uint32le effect id
 NAME_OFF, NAME_LEN = 100, 11   # ASCII effect name, null-padded
@@ -140,7 +178,128 @@ def read_zd2(path):
     return eid, name
 
 
-def check_envelope(data):
+# The header target @12 is a bitfield. zoom-zt2's zoomzt2.py names bit
+# 0x0080 "ms-50g+" and bit 0x0200 "ms-80ir+". In the stock files: every
+# MS-50G+, MS-60B+ and MS-70CDR+ effect has 0x0080 set; every MS-80IR+
+# effect has 0x0200 set, and 15 of its 40 have 0x0080 too. An upload must
+# have the bit of the model it goes to. On an MS-80IR+, an effect with
+# target 0x0090 installed and read back byte-equal, but in a patch it
+# showed ON with every parameter at 0 and no name on the screen (one
+# session, seen twice); the build that worked there changed the target
+# and the effect's group name, so which of the two mattered is not known.
+# A 0x0200-only file has not been tried on the other three models. A
+# model with no row here is refused. This table lists the models whose
+# stock files were surveyed; it does not say a model was tested.
+TARGET_MODEL_BIT = {"MS-50G+": 0x0080, "MS-60B+": 0x0080,
+                    "MS-70CDR+": 0x0080, "MS-80IR+": 0x0200}
+TARGET_ANY_MODEL_BIT = 0x0080 | 0x0200
+
+
+def check_target_for_model(data, model):
+    """The per-model half of the target check: a list of violations for
+    uploading this container to a pedal that says it is `model` (empty
+    means allowed). check_envelope() checks only that 0x0080 or 0x0200 is
+    set, because it runs before the pedal is asked."""
+    target = struct.unpack_from("<I", data, 12)[0]
+    bit = {k.upper(): v for k, v in TARGET_MODEL_BIT.items()}.get(
+        (model or "").upper())
+    if bit is None:
+        return ["this installer has not been used on a %s, so it has no "
+                "target rule for one" % model]
+    if not target & bit:
+        return ["the file's target 0x%04x does not have bit 0x%04x set, "
+                "which every stock %s effect has; the file was built for "
+                "another model" % (target, bit, model)]
+    return []
+
+
+# The group byte @95 and the group name @111 (11 bytes, NUL-terminated) say
+# which browser category an effect sits in, and each model numbers its
+# categories its own way: group 9 is SFX on an MS-60B+ but REVERB on an
+# MS-70CDR+, and group 6 is TOOL on an MS-80IR+ but MODULATION on the
+# guitar pedals. One file may serve several models when its group byte AND
+# name agree on each of them; the target bits alone cannot say that. The
+# table is MODEL_GROUP_NAMES in tools/model_groups.py, taken from the stock
+# files of each model; the builder writes from the same table, so the
+# builder and the installer can never disagree about it. That module is
+# standard library only, so this check needs none of the builder's
+# dependencies.
+GROUP_OFF = 95
+GROUP_NAME_OFF, GROUP_NAME_LEN = 111, 11
+
+
+def check_group_for_model(data, model):
+    """The group half of the per-model check: a list of violations for
+    uploading this container to a pedal that says it is `model` (empty
+    means allowed). Fails closed: no table for the model, or a table that
+    cannot be loaded, is a violation."""
+    try:
+        import model_groups
+        tables = model_groups.MODEL_GROUP_NAMES
+    except Exception as e:
+        return ["the group table (tools/model_groups.py) could not be "
+                "loaded: %s" % e]
+    table = tables.get((model or "").lower())
+    if table is None:
+        return ["this installer has no group table for a %s" % model]
+    group = data[GROUP_OFF]
+    raw = data[GROUP_NAME_OFF:GROUP_NAME_OFF + GROUP_NAME_LEN]
+    got = raw.split(b"\x00", 1)[0].decode("ascii", "replace")
+    want = table.get(group)
+    if want is None:
+        return ["the file's group %d is not a category on the %s (its "
+                "groups are %s); the file was built for another model"
+                % (group, model, sorted(table))]
+    if got != want:
+        return ["the file's group name %r is not the %s's name %r for "
+                "group %d; the file was built for another model"
+                % (got, model, want, group)]
+    return []
+
+
+def check_model_fit(data, model):
+    """Everything the per-model gate checks: the target bit and the group.
+    A list of violations; empty means the file fits the model."""
+    return check_target_for_model(data, model) + check_group_for_model(
+        data, model)
+
+
+def _skip_hint():
+    return ("If you know what you are doing, %s turns this check off at "
+            "your own risk; read %s first." % (SKIP_MODEL_CHECK_FLAG,
+                                               SKIP_MODEL_CHECK_DOC))
+
+
+def target_gate(path, skip=False):
+    """The model check _autosave_off runs on an upload: exits 2 before any
+    file is sent when the file's target or group does not fit the model the
+    pedal says it is. With `skip` (--skip-model-check) it prints a warning
+    instead. The file is read when the check runs."""
+    def check(model):
+        with open(path, "rb") as f:
+            data = f.read()
+        target = struct.unpack_from("<I", data, 12)[0]
+        errs = check_model_fit(data, model)
+        if errs and skip:
+            print("pedal_diy: WARNING - %s: %s. Going ahead because %s was "
+                  "given. On a model this installer has not been used on, "
+                  "its other checks (the load limit, the free-space margin) "
+                  "rest on numbers measured on other models."
+                  % (SKIP_MODEL_CHECK_FLAG, "; ".join(errs),
+                     SKIP_MODEL_CHECK_FLAG))
+            return
+        if errs:
+            die("refusing to upload %s to this %s: %s. %s"
+                % (os.path.basename(path), model, "; ".join(errs),
+                   _skip_hint()), EXIT_REFUSED)
+        print("pedal_diy: target 0x%04x and group %d '%s' fit the %s"
+              % (target, data[GROUP_OFF],
+                 data[GROUP_NAME_OFF:GROUP_NAME_OFF + GROUP_NAME_LEN]
+                 .split(b"\x00", 1)[0].decode("ascii", "replace"), model))
+    return check
+
+
+def check_envelope(data, check_target=True):
     """Container-envelope lint for a file about to be UPLOADED. Returns a
     list of violations; empty means clean.
 
@@ -151,6 +310,9 @@ def check_envelope(data):
     file carries the constant 120. Whether that byte caused the losses is
     unproven, but nothing with an out-of-invariant envelope may reach a
     pedal's storage again: uploads are refused unless every check passes.
+
+    `check_target=False` (--skip-model-check) leaves out the one check on
+    the target @12; the MS-200D+ stock files (0x0100) fail it by design.
     """
     errs = []
     if len(data) < 144 or data[:4] != b"ZDLF":
@@ -167,9 +329,10 @@ def check_envelope(data):
         errs.append("checksum @8 does not validate (stored 0x%08x, "
                     "computed 0x%08x)" % (stored, calc))
     target = struct.unpack_from("<I", data, 12)[0]
-    if not target & 0x0080:
-        errs.append("target 0x%04x lacks the MS Plus family bit 0x0080 "
-                    "(stock MS-70CDR+ effects carry 0x0090)" % target)
+    if check_target and not target & TARGET_ANY_MODEL_BIT:
+        errs.append("target 0x%04x has neither bit 0x0080 (set in every "
+                    "stock MS-50G+, MS-60B+ and MS-70CDR+ effect) nor bit "
+                    "0x0200 (set in every stock MS-80IR+ effect)" % target)
     # The remaining header invariants hold in 633/633 stock files
     # (verified across the stock corpus) and in every build these tools
     # produce; a violation means a malformed or corrupted container.
@@ -179,8 +342,10 @@ def check_envelope(data):
         errs.append("bytes @125..127 are not zero")
     eid = struct.unpack_from("<I", data, ID_OFF)[0]
     if data[95] != (eid >> 24) & 0xFF:
-        errs.append("group byte @95 (%d) does not match the id's top byte "
-                    "(0x%08x)" % (data[95], eid))
+        errs.append("group byte @95 (%d, the browser group) does not match "
+                    "the id's top byte (0x%08x); these tools keep the two "
+                    "equal, so the effect-list entry lands in the right "
+                    "group section" % (data[95], eid))
     nm = data[NAME_OFF:NAME_OFF + NAME_LEN]
     if nm[0] == 0 or not all(0x20 <= b < 0x7F
                              for b in nm.split(b"\x00", 1)[0]):
@@ -239,17 +404,21 @@ def check_zic(data):
     return errs
 
 
-def require_clean_envelope(path):
+def require_clean_envelope(path, skip_model_check=False):
     """Die (fail-closed) if the file's container envelope is out of
     invariant. Called on every path that UPLOADS the file's bytes (install,
     writetest); uninstall deletes by name and is exempt so a bad file can
-    always be removed."""
+    always be removed. `skip_model_check` leaves out the target check
+    only."""
     with open(path, "rb") as f:
         data = f.read()
-    errs = check_envelope(data)
+    errs = check_envelope(data, check_target=not skip_model_check)
     if errs:
-        die("container envelope out of invariant, refusing to upload %s: %s"
-            % (os.path.basename(path), "; ".join(errs)), EXIT_REFUSED)
+        hint = ""
+        if len(errs) == 1 and errs[0].startswith("target "):
+            hint = " " + _skip_hint()
+        die("container envelope out of invariant, refusing to upload %s: %s.%s"
+            % (os.path.basename(path), "; ".join(errs), hint), EXIT_REFUSED)
 
 
 def require_clean_zic(zic_path):
@@ -267,6 +436,34 @@ def require_clean_zic(zic_path):
             % (os.path.basename(zic_path), "; ".join(errs)), EXIT_REFUSED)
 
 
+def require_load_limit(path, op, eid, name, announce=False):
+    """The load-limit gate: die (fail-closed) unless the file's LOADED image
+    is within tools/load_limit.py's LOAD_LIMIT_BYTES. Called on every path
+    that UPLOADS the file (install, writetest): from main() before the pedal
+    is contacted (announce=True prints the verdict), and again by the upload
+    paths themselves before any pedal traffic. Uninstall is exempt, so an
+    over-limit file can always be removed. Reads only the local file."""
+    base = os.path.basename(path)
+    try:
+        import load_limit
+        with open(path, "rb") as f:
+            secs = load_limit.zd2_alloc_sections(f.read())
+    except Exception as e:
+        log(op, path, eid, name, "REFUSED-LOAD-UNMEASURABLE")
+        die("cannot measure the LOADED image of %s (%s: %s). Refusing to "
+            "upload it: the per-effect load limit cannot be checked, and an "
+            "image over it freezes the pedal when a patch loads it."
+            % (base, type(e).__name__, e), EXIT_REFUSED)
+    try:
+        line = load_limit.check(secs, where=base)
+    except load_limit.LoadLimitError as e:
+        log(op, path, eid, name, "REFUSED-LOAD-LIMIT")
+        die("%s Saved into a boot patch it would freeze the pedal at every "
+            "boot. Refusing to upload it." % e, EXIT_REFUSED)
+    if announce:
+        print("pedal_diy: %s - %s" % (base, line))
+
+
 def is_diy_id(eid):
     """True iff eid is a DIY id this tool recognizes (never a stock id).
 
@@ -275,8 +472,11 @@ def is_diy_id(eid):
     scheme keeps byte98 (id bits 16..23) at 0; a nonzero byte98 is not
     recognized here. Given byte98 == 0 and a category group byte
     (0x01..0x1d), the DIY bands by low16 are:
-      - legacy DIY page   0x0f00..0x0fff  (the group-7 fleet)
-      - playground        0x1000..0x1fff  (own-pedal only, never distributed)
+      - legacy DIY page   0x0f00..0x0fff  (older DIY builds, group 7 only)
+      - playground        0x1000..0x13ff  (own-pedal only, never distributed)
+      - reserved          0x1400..0x1fff  (the build tool refuses it; it is
+                                           never stock, so it counts as DIY
+                                           here and stays removable)
       - author ranges     0x2000..0xffff  (one per author; see
                                            docs/id-scheme.md)
     The legacy page is matched as its full 0x07000f00..0x07000fff id.
@@ -422,6 +622,198 @@ def log(op, path, eid, name, decision):
         pass  # logging must never block a safety decision
 
 
+# ----------------------------------------------------------- the patch scan
+#
+# Before an uninstall, the patches are READ (never written) to find the ones
+# that use the effect. Three read requests, fixed bytes; the slot read
+# appends the bank and program:
+#   52 00 6E 44                    patch info   -> 52 00 6E 43 ...
+#   52 00 6E 46 00 00 <bank><prog> one patch    -> 52 00 6E 45 00 00 ...
+#   52 00 6E 64 13                 current one  -> 52 00 6E 64 12 ...
+# The pedal's own patch-info reply gives the patch count and bank size, so
+# no per-model table is needed.
+
+PATCH_INFO_REQ = [0x52, 0x00, 0x6E, 0x44]
+SLOT_READ_REQ = [0x52, 0x00, 0x6E, 0x46, 0x00, 0x00]
+CURRENT_PATCH_REQ = [0x52, 0x00, 0x6E, 0x64, 0x13]
+PATCH_REPLY_TIMEOUT = 3.0      # seconds per read
+MAX_PATCHES = 500              # a patch-info reply above this is garbage
+EDTB_ENTRY = 24                # one effect record in a patch
+RECORD_ID_MASK = 0x1FFFFFFF    # a record stores 29 bits of the id
+
+
+def _unpack_reply(packet, start, length):
+    """The `length` data bytes packed from packet[start:], or None if the
+    packet is short or its CRC tail does not match."""
+    import binascii
+    import file_session as fs
+    packed = length + (length + 6) // 7      # 7 data bytes ride in 8
+    if len(packet) < start + packed + 5:
+        return None
+    data = bytes(fs.unpack7(list(packet[start:start + packed])))[:length]
+    if len(data) != length:
+        return None
+    if (fs.tail_to_int(list(packet[-5:])) ^ 0xFFFFFFFF) \
+            != binascii.crc32(data):
+        return None
+    return data
+
+
+def parse_patch_info(packet):
+    """(patch count, bank size) from a `43` reply, or None."""
+    p = list(packet)
+    if len(p) < 12 or p[:4] != [0x52, 0x00, 0x6E, 0x43]:
+        return None
+    return p[4] | (p[5] << 7), p[10] | (p[11] << 7)
+
+
+def parse_slot_reply(packet, bank, program):
+    """The patch bytes of a `45 00 00` reply for exactly this bank and
+    program, or None. A reply with no data is None too: no pedal has been
+    seen to send one, so it is not taken for an empty slot."""
+    p = list(packet)
+    if len(p) < 12 or p[:6] != [0x52, 0x00, 0x6E, 0x45, 0x00, 0x00]:
+        return None
+    if (p[6] | (p[7] << 7)) != bank or (p[8] | (p[9] << 7)) != program:
+        return None
+    length = p[10] | (p[11] << 7)
+    if length == 0:
+        return None
+    return _unpack_reply(p, 12, length)
+
+
+def parse_current_reply(packet):
+    """The patch bytes of a `64 12` reply, or None."""
+    p = list(packet)
+    if len(p) < 8 or p[:5] != [0x52, 0x00, 0x6E, 0x64, 0x12]:
+        return None
+    length = p[6] | (p[7] << 7)
+    if length == 0:
+        return None
+    return _unpack_reply(p, 8, length)
+
+
+def patch_effect_ids(data):
+    """(name, header ids, record ids) of one patch, or None if the bytes do
+    not decode. A patch starts "PTCF", its length, a version, the effect
+    count and more header fields, then one 32-bit id per effect from offset
+    36, then tagged chunks ("EDTB" holds one 24-byte record per effect, its
+    id in bits 1..29 of the little-endian record; "NAME" holds the name)."""
+    data = bytes(data)
+    if len(data) < 36 or data[:4] != b"PTCF":
+        return None
+    total = int.from_bytes(data[4:8], "little")
+    count = int.from_bytes(data[12:16], "little")
+    off = 36 + 4 * count
+    if total > len(data) or count > 16 or off > total:
+        return None
+    header = [int.from_bytes(data[36 + 4 * i:40 + 4 * i], "little")
+              for i in range(count)]
+    records = []
+    name = data[26:36]
+    while off < total:
+        if off + 8 > total:
+            return None
+        tag = data[off:off + 4]
+        size = int.from_bytes(data[off + 4:off + 8], "little")
+        body = data[off + 8:off + 8 + size]
+        if off + 8 + size > total:
+            return None
+        if tag == b"EDTB":
+            if size % EDTB_ENTRY:
+                return None
+            for i in range(0, size, EDTB_ENTRY):
+                v = int.from_bytes(body[i:i + EDTB_ENTRY], "little")
+                records.append((v >> 1) & RECORD_ID_MASK)
+        elif tag == b"NAME":
+            name = body
+        off += 8 + size
+    name = name.split(b"\x00")[0].decode("ascii", "replace").strip()
+    return name, header, records
+
+
+def patch_uses(parsed, eid):
+    """True if a decoded patch names the effect id anywhere."""
+    _name, header, records = parsed
+    return eid in header or (eid & RECORD_ID_MASK) in records
+
+
+def _ask(transport, request, parse, timeout=PATCH_REPLY_TIMEOUT):
+    """Send one read request; return the first reply `parse` accepts, or
+    None at the deadline. Every receive is bounded."""
+    while transport.recv(0.01) is not None:
+        pass                    # drop stale traffic first
+    transport.send(request)
+    deadline = time.monotonic() + timeout
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        packet = transport.recv(left)
+        if packet is None:
+            return None
+        got = parse(packet)
+        if got is not None:
+            return got
+
+
+def check_patches(transport, eid, name):
+    """The uninstall's patch scan: read every saved patch and the current
+    patch (reads only), list the saved ones that use the effect, and REFUSE
+    (exit 2, nothing written) if the current patch uses it or any read
+    fails. Returns the list of (patch number, patch name). This is the
+    testable core - it takes a transport, so install_selftest.py drives it
+    against the mock pedal."""
+    info = _ask(transport, PATCH_INFO_REQ, parse_patch_info)
+    if info is None:
+        die("the pedal did not answer the patch-info read, so the patches "
+            "cannot be checked for '%s'. Nothing was changed." % name)
+    count, bank_size = info
+    if not (1 <= count <= MAX_PATCHES and 1 <= bank_size <= count):
+        die("the pedal reports %d patches in banks of %d, which this tool "
+            "does not trust. Nothing was changed." % (count, bank_size))
+    saved = []
+    for number in range(1, count + 1):
+        bank, program = divmod(number - 1, bank_size)
+        request = SLOT_READ_REQ + [bank & 0x7F, bank >> 7,
+                                   program & 0x7F, program >> 7]
+        data = _ask(transport, request,
+                    lambda p: parse_slot_reply(p, bank, program))
+        if data is None:
+            die("no valid read of patch %d, so the patches cannot be checked "
+                "for '%s'. Nothing was changed; retry." % (number, name))
+        parsed = patch_effect_ids(data)
+        if parsed is None:
+            die("patch %d does not decode as a patch. Nothing was changed."
+                % number)
+        if patch_uses(parsed, eid):
+            saved.append((number, parsed[0]))
+    current = _ask(transport, CURRENT_PATCH_REQ, parse_current_reply)
+    parsed = None if current is None else patch_effect_ids(current)
+    if parsed is None:
+        die("no valid read of the current patch, so this tool cannot tell "
+            "whether '%s' is loaded right now. Nothing was changed; retry."
+            % name)
+    print("pedal_diy: read %d saved patches and the current patch "
+          "(reads only)" % count)
+    if saved:
+        print("pedal_diy: %d saved patch%s use%s '%s': %s"
+              % (len(saved), "" if len(saved) == 1 else "es",
+                 "s" if len(saved) == 1 else "",
+                 name, ", ".join("%d '%s'" % s for s in saved)))
+        print("  After the uninstall they still name the effect. What the "
+              "pedal does with a patch whose effect is missing has not been "
+              "tested here: reinstall the effect before you select one of "
+              "them.")
+    else:
+        print("pedal_diy: no saved patch uses '%s'" % name)
+    if patch_uses(parsed, eid):
+        die("the CURRENT patch ('%s') uses '%s', so its code may be running "
+            "right now. Select a patch without it first, then retry. "
+            "Nothing was changed." % (parsed[0], name))
+    return saved
+
+
 # --------------------------------------------------------------- the transfer
 
 def _connect():
@@ -435,22 +827,91 @@ def _connect():
     return pedal
 
 
-def _autosave_off(pedal):
-    """Force autosave OFF and require the pedal's ACK (fail-closed). A binary
-    install itself never writes a patch, but the audition that follows can if
-    autosave silently saves it; enforcing it here means even a session that
-    skipped safe_connect.py has the invariant confirmed before any write."""
+@contextlib.contextmanager
+def _guard_refusals():
+    """pedal_common's guards (the which-pedal and autosave checks) refuse
+    with sys.exit(<message>), which exits 1; this tool's refusals before
+    any write exit EXIT_REFUSED (2). Print the message and exit 2 instead.
+    A numeric exit (a die() from inside the block) passes through."""
+    try:
+        yield
+    except SystemExit as e:
+        if isinstance(e.code, str):
+            sys.stderr.write(e.code.rstrip("\n") + "\n")
+            sys.exit(EXIT_REFUSED)
+        raise
+
+
+def _autosave_off(pedal, expect_model=None, patch_scan=None,
+                  model_check=None):
+    """Identify the pedal, then force autosave OFF and require the pedal's ACK
+    (both fail-closed). A binary install itself never writes a patch, but the
+    audition that follows can if autosave silently saves it; enforcing it here
+    means even a session that skipped safe_connect.py has the invariant
+    confirmed before any write.
+
+    The identity check inside assert_autosave_off also refuses when more than
+    one MS Plus pedal is connected: every message is addressed to the family
+    byte 0x6E with no model byte, so with two pedals an install aimed at one
+    can land on the other. `expect_model` (--expect-model) pins the model.
+
+    `patch_scan` (uninstall only) runs while editor mode is still on, before
+    PC mode: the patch reads are made in the same state as the autosave
+    check. Editor mode is left whether the scan passes or refuses.
+
+    `model_check` (target_gate(), uploads only) is called with the model
+    name the pedal gave, before PC mode and before any file is sent."""
     import pedal_common
-    pedal_common.assert_autosave_off(pedal)   # exits(2) unless the pedal ACKs
+    # exits 2 unless the pedal is a KNOWN (and, with --expect-model, the
+    # EXPECTED) model AND ACKs autosave = 0
+    with _guard_refusals():
+        info = pedal_common.assert_autosave_off(pedal,
+                                                expect_model=expect_model)
     print("pedal_diy: autosave OFF, confirmed by the pedal's own ACK")
-    pedal_common.editor_off(pedal)
+    try:
+        if model_check is not None:
+            model_check(info["name"])
+        if patch_scan is not None:
+            patch_scan()
+    finally:
+        pedal_common.editor_off(pedal)
+
+
+def _leave_pcmode(sess, why):
+    """Exit PC mode after a refusal or a verified-safe abort: the pedal is
+    unchanged, so leaving is unconditionally safe. If even this fails, say
+    what the USB-icon-only screen means and name the cure."""
+    try:
+        sess.pcmode_off()
+        print("pedal_diy: PC mode exited on the %s path - the pedal is back "
+              "on its own screen." % why)
+    except Exception:
+        print("pedal_diy: WARNING - could not exit PC mode after the %s. If "
+              "the pedal shows only the USB icon, run `pedal_diy.py rescue`."
+              % why)
+
+
+@contextlib.contextmanager
+def _refusals_leave_pcmode(sess):
+    """Every refusal (a SystemExit from die()) raised inside this block,
+    after pcmode_on() and BEFORE the first write, leaves PC mode before it
+    propagates, exit code unchanged. A refusal has changed nothing, and a
+    pedal left in PC mode makes the next tool's autosave check refuse (in PC
+    mode the pedal never answers it). Never wrap a write in this: a
+    transfer that fails mid-way must NOT be followed by PC-mode-off."""
+    try:
+        yield
+    except SystemExit:
+        _leave_pcmode(sess, "refusal")
+        raise
 
 
 def _compute_flst(pedal, sess, op, path, eid, name):
     """Download the current effect list, compute the new one offline, and
     VALIDATE it before anything is written. Returns (flst_old, flst_new,
     files) or dies fail-closed. `files` is [(pedal-name, bytes)] to upload,
-    icon first (install only)."""
+    icon first (install only). The caller wraps it in
+    _refusals_leave_pcmode, so a refusal here leaves PC mode."""
     import file_session as fs
     import flst_check
     import zoomzt2
@@ -506,7 +967,8 @@ def _compute_flst(pedal, sess, op, path, eid, name):
     return flst_old, flst_new, files
 
 
-def _execute(pedal, sess, op, path, eid, name, margin=None):
+def _execute(pedal, sess, op, path, eid, name, margin=None,
+             skip_model_check=False):
     """Compute+validate the effect list, run the transfer, report. Assumes
     `sess` is already in PC mode. `pedal` is only used for its ZT2 grammar
     helpers (add_effect_from_filename). Returns an exit code. This is the
@@ -514,11 +976,15 @@ def _execute(pedal, sess, op, path, eid, name, margin=None):
     against the mock pedal end to end."""
     import file_session as fs
 
-    if op == "install":
-        require_clean_envelope(path)
-        require_clean_zic(os.path.splitext(path)[0] + ".ZIC")
-
-    flst_old, flst_new, files = _compute_flst(pedal, sess, op, path, eid, name)
+    # every refusal before the first write leaves PC mode (the pedal is
+    # unchanged), so the next tool's pre-flight is not stranded
+    with _refusals_leave_pcmode(sess):
+        if op == "install":
+            require_clean_envelope(path, skip_model_check)
+            require_clean_zic(os.path.splitext(path)[0] + ".ZIC")
+            require_load_limit(path, op, eid, name)
+        flst_old, flst_new, files = _compute_flst(pedal, sess, op, path,
+                                                  eid, name)
 
     # uninstall needs the pedal filenames (effect + its icon)
     base = os.path.basename(path)
@@ -535,18 +1001,25 @@ def _execute(pedal, sess, op, path, eid, name, margin=None):
         else:
             result = fs.uninstall_effect(sess, [base, zic_base],
                                          flst_old, flst_new)
+    except fs.RefusedBeforeWrite as e:
+        sys.stderr.write("pedal_diy: REFUSED - %s\n" % e)
+        log(op, path, eid, name, "REFUSED")
+        _leave_pcmode(sess, "refusal")
+        return EXIT_REFUSED
     except fs.TransferAborted as e:
         print("pedal_diy: transfer did NOT complete, but the pedal was "
               "verified SAFE - nothing was changed.")
         print("  reason: %s" % e)
         log(op, path, eid, name, "SAFE-ABORT")
+        # verified safe and unchanged, so leave PC mode too
+        _leave_pcmode(sess, "safe abort")
         return EXIT_SAFE_ABORT
     except fs.PedalUnresolved as e:
-        # The DO-NOT-POWER-CYCLE banner has already been printed by the
+        # The TRANSFER UNRESOLVED banner has already been printed by the
         # engine. Do NOT disconnect abruptly or advise a reboot.
         log(op, path, eid, name, "UNRESOLVED")
-        print("pedal_diy: run `pedal_diy.py rescue` while the pedal stays "
-              "POWERED. Details: %s" % e)
+        print("pedal_diy: run `pedal_diy.py rescue` now, before anything "
+              "else (a power-cycle ends that attempt). Details: %s" % e)
         return EXIT_UNRESOLVED
 
     sess.pcmode_off()
@@ -555,11 +1028,15 @@ def _execute(pedal, sess, op, path, eid, name, margin=None):
               "retr%s). Now, in order (SAFETY.md):"
               % (result["flst_retries"],
                  "y" if result["flst_retries"] == 1 else "ies"))
-        print("  1. Audition it in a scratch patch and NEVER save the patch.")
-        print("  2. Replacing it later? UNINSTALL FIRST (or the new upload "
+        print("  1. A build you are still testing: audition it in a scratch "
+              "patch and NEVER save the patch.")
+        print("  2. A released effect you trust may be saved into patches, "
+              "but keep the boot patch (the one the pedal starts on) "
+              "stock-only until you have played the effect through.")
+        print("  3. Replacing it later? UNINSTALL FIRST (or the new upload "
               "is refused because the name already exists).")
-        print("  3. Uninstall it at the end of the session; leave only "
-              "effects you trust.")
+        print("  4. Uninstall test builds at the end of the session; leave "
+              "only effects you trust.")
     else:
         print("pedal_diy: uninstalled and effect-list-verified. Confirm it "
               "is gone: tools-pedal/readback.py %s <out> reports ABSENT."
@@ -568,27 +1045,51 @@ def _execute(pedal, sess, op, path, eid, name, margin=None):
     return EXIT_OK
 
 
-def _run_transfer(op, path, eid, name, margin=None):
+def _session_log(line):
+    """The transfer engine's log lines that a user should see. The engine
+    logs every message it sends and receives; only the free-space gate's
+    verdict is worth printing on a normal run, because it shows that the
+    gate read the pedal's free space."""
+    if line.startswith("free space OK"):
+        print("pedal_diy: " + line)
+
+
+def _run_transfer(op, path, eid, name, margin=None, expect_model=None,
+                  skip_model_check=False):
     """The single-connection transfer. Returns an exit code. `margin` is
     the free-space override in bytes (None = the default), floor-checked
-    by main() and again by the engine."""
+    by main() and again by the engine. `expect_model` is --expect-model.
+    `skip_model_check` is --skip-model-check: the target checks warn
+    instead of refusing."""
     import file_session as fs
 
     pedal = _connect()
-    sess = fs.FileSession(fs.MidoTransport(pedal.inport, pedal.outport),
-                          log=lambda line: None)
+    transport = fs.MidoTransport(pedal.inport, pedal.outport)
+    sess = fs.FileSession(transport, log=_session_log)
+    scan = None
+    if op == "uninstall":
+        def scan():
+            try:
+                check_patches(transport, eid, name)
+            except SystemExit:
+                log(op, path, eid, name, "REFUSED-PATCH-SCAN")
+                raise
+    gate = (target_gate(path, skip=skip_model_check)
+            if op != "uninstall" else None)
     try:
-        _autosave_off(pedal)
+        _autosave_off(pedal, expect_model, patch_scan=scan, model_check=gate)
         sess.pcmode_on()
         if op == "writetest":
-            return _writetest(sess, path, eid, name, margin=margin)
-        return _execute(pedal, sess, op, path, eid, name, margin=margin)
+            return _writetest(sess, path, eid, name, margin=margin,
+                              skip_model_check=skip_model_check)
+        return _execute(pedal, sess, op, path, eid, name, margin=margin,
+                        skip_model_check=skip_model_check)
     finally:
         if pedal.is_connected():
             pedal.disconnect()
 
 
-def _writetest(sess, path, eid, name, margin=None):
+def _writetest(sess, path, eid, name, margin=None, skip_model_check=False):
     """The effect-list-free write exercise: upload + readback-verify + delete
     a DIY binary WITHOUT ever computing or writing the effect list; the list
     is read back before and after only to PROVE it never changed. This is
@@ -597,21 +1098,23 @@ def _writetest(sess, path, eid, name, margin=None):
     import file_session as fs
     import flst_check
 
-    require_clean_envelope(path)
-
     base = os.path.basename(path)
-    flst_old = sess.download(fs.FLST_NAME)
-    sess.close()
-    ok, problems, entries = flst_check.validate_flst(flst_old)
-    if not ok:
-        die("the effect list currently ON THE PEDAL does not validate - "
-            "refusing any write while it reads back broken (%s)"
-            % "; ".join(problems), EXIT_REFUSED)
-    if any(e[1] == base for e in entries):
-        die("'%s' is REFERENCED by the pedal's effect list - the write test "
-            "deletes its file at the end, which would strand that entry. "
-            "Use a DIY effect the pedal's list does not know." % base,
-            EXIT_REFUSED)
+    # every refusal before the first write leaves PC mode
+    with _refusals_leave_pcmode(sess):
+        require_clean_envelope(path, skip_model_check)
+        require_load_limit(path, "writetest", eid, name)
+        flst_old = sess.download(fs.FLST_NAME)
+        sess.close()
+        ok, problems, entries = flst_check.validate_flst(flst_old)
+        if not ok:
+            die("the effect list currently ON THE PEDAL does not validate - "
+                "refusing any write while it reads back broken (%s)"
+                % "; ".join(problems), EXIT_REFUSED)
+        if any(e[1] == base for e in entries):
+            die("'%s' is REFERENCED by the pedal's effect list - the write "
+                "test deletes its file at the end, which would strand that "
+                "entry. Use a DIY effect the pedal's list does not know."
+                % base, EXIT_REFUSED)
 
     with open(path, "rb") as f:
         data = f.read()
@@ -622,17 +1125,24 @@ def _writetest(sess, path, eid, name, margin=None):
           % (base, eid, name))
     try:
         fs.writetest_effect(sess, base, data, flst_old, margin=margin)
+    except fs.RefusedBeforeWrite as e:
+        sys.stderr.write("pedal_diy: REFUSED - %s\n" % e)
+        log("writetest", path, eid, name, "REFUSED")
+        _leave_pcmode(sess, "refusal")
+        return EXIT_REFUSED
     except fs.TransferAborted as e:
         print("pedal_diy: write test did NOT complete, but the pedal was "
               "verified SAFE - nothing was changed.")
         print("  reason: %s" % e)
         log("writetest", path, eid, name, "SAFE-ABORT")
+        _leave_pcmode(sess, "safe abort")
         return EXIT_SAFE_ABORT
     except fs.PedalUnresolved as e:
-        # The DO-NOT-POWER-CYCLE banner has already been printed by the engine.
+        # The TRANSFER UNRESOLVED banner has already been printed by the
+        # engine.
         log("writetest", path, eid, name, "UNRESOLVED")
-        print("pedal_diy: run `pedal_diy.py rescue` while the pedal stays "
-              "POWERED. Details: %s" % e)
+        print("pedal_diy: run `pedal_diy.py rescue` now, before anything "
+              "else (a power-cycle ends that attempt). Details: %s" % e)
         return EXIT_UNRESOLVED
 
     sess.pcmode_off()
@@ -665,6 +1175,7 @@ def _rescue(argv):
 
     good_path = None
     remove_path = None
+    expect_model = None
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -673,9 +1184,26 @@ def _rescue(argv):
             if i >= len(argv):
                 die("--remove needs a path", EXIT_REFUSED)
             remove_path = argv[i]
-        elif not a.startswith("--") and good_path is None:
+        elif a == "--expect-model":
+            i += 1
+            if i >= len(argv):
+                die("--expect-model needs a value", EXIT_REFUSED)
+            expect_model = argv[i]
+        elif a == "--write-back":
+            pass
+        elif a.startswith("--"):
+            die("rescue: unknown flag %r (known: --remove FILE, "
+                "--write-back, --expect-model MODEL)" % a, EXIT_REFUSED)
+        elif good_path is None:
             good_path = a
         i += 1
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import pedal_common
+    if expect_model is not None:
+        known = pedal_common.known_model_names()
+        if expect_model.upper() not in {k.upper() for k in known}:
+            die("--expect-model %r is not a known model. Known: %s"
+                % (expect_model, ", ".join(known)), EXIT_REFUSED)
     good = None
     if good_path:
         with open(good_path, "rb") as f:
@@ -696,7 +1224,19 @@ def _rescue(argv):
         base = os.path.basename(remove_path)
         remove_names = [os.path.splitext(base)[0] + ".ZIC", base]
 
+    # Rescue runs WITHOUT the autosave pre-flight (a wedged pedal cannot
+    # answer it), yet it can rewrite the effect list and delete files. So
+    # the port-count check, which needs no answer from the pedal, always
+    # runs: with two MS Plus pedals connected a rescue could land on the
+    # wrong one. The identity check runs only when a model was named,
+    # because a pedal stuck in PC mode cannot answer it.
+    with _guard_refusals():
+        pedal_common.assert_single_pedal_port()
     pedal = _connect()
+    if expect_model is not None:
+        with _guard_refusals():
+            pedal_common.assert_pedal_identity(pedal,
+                                               expect_model=expect_model)
     sess = fs.FileSession(fs.MidoTransport(pedal.inport, pedal.outport),
                           log=lambda line: print("  " + line))
     try:
@@ -737,8 +1277,10 @@ def _rescue_session(sess, good, good_path, remove_names, write_back):
         sess.close()
     except fs.TransferError as e:
         print("pedal_diy rescue: could not read the effect list back "
-              "(%s). Keep the pedal POWERED; the file API is still not "
-              "responding." % e)
+              "(%s); the file API is still not responding. There is no "
+              "known next step: nothing says a power-cycle is safe, and "
+              "nothing says waiting helps. Write down the state (SAFETY.md, "
+              "'If the pedal misbehaves')." % e)
         return EXIT_UNRESOLVED
     ok, problems, entries = flst_check.validate_flst(on_pedal)
     if ok:
@@ -764,9 +1306,10 @@ def _rescue_session(sess, good, good_path, remove_names, write_back):
                         sess.close()
                         if still_present:
                             print("pedal_diy rescue: '%s' still present "
-                                  "after a delete attempt. Keep the "
-                                  "pedal POWERED; do not power-cycle."
-                                  % nm)
+                                  "after a delete attempt. The effect "
+                                  "list reads back valid, but this file's "
+                                  "state is unknown; write down the state "
+                                  "before any power-cycle." % nm)
                             return EXIT_UNRESOLVED
                         print("pedal_diy rescue: removed orphan file "
                               "'%s'." % nm)
@@ -788,16 +1331,16 @@ def _rescue_session(sess, good, good_path, remove_names, write_back):
     for p in problems:
         print("    - %s" % p)
     if good is None:
-        print("  Keep the pedal POWERED. Re-run rescue with a known-good "
+        print("  Before any power-cycle, re-run rescue with a known-good "
               "FLST_SEQ.ZT2 (e.g. from your backup) to rewrite it.")
         return EXIT_UNRESOLVED
 
     # Write-back is a real mutation; require explicit confirmation.
     if not write_back:
         print("  A known-good FLST was supplied. To rewrite the effect "
-              "list from it, re-run with --write-back. The pedal stays "
-              "POWERED throughout; the write is timeout-guarded and "
-              "retried, and verified by readback.")
+              "list from it, re-run with --write-back, before any "
+              "power-cycle. The write is timeout-guarded and retried, and "
+              "verified by readback.")
         return EXIT_UNRESOLVED
     print("pedal_diy rescue: rewriting the effect list from %s ..."
           % os.path.basename(good_path))
@@ -807,8 +1350,9 @@ def _rescue_session(sess, good, good_path, remove_names, write_back):
         # PedalUnresolved: the write window failed (banner already shown).
         # TransferError: a read-only pre-window check failed (link, space,
         # or the list changed under us) - no write happened.
-        print("pedal_diy rescue: rewrite did not complete (%s). Keep the "
-              "pedal POWERED." % e)
+        print("pedal_diy rescue: rewrite did not complete (%s). Write down "
+              "the state before anything else; nothing says a power-cycle "
+              "is safe now." % e)
         return EXIT_UNRESOLVED
     sess.pcmode_off()
     print("pedal_diy rescue: effect list rewritten and verified. Safe to "
@@ -817,32 +1361,51 @@ def _rescue_session(sess, good, good_path, remove_names, write_back):
 
 
 def main(argv):
+    # --skip-model-check, LEADING (before --free-margin-kb when both are
+    # given). Anywhere else it is refused, so it is always a deliberate,
+    # visible choice at the start of the command.
+    skip_model_check = bool(argv) and argv[0] == SKIP_MODEL_CHECK_FLAG
+    if skip_model_check:
+        argv = argv[1:]
+        after = argv[2:] if argv[:1] == [FREE_MARGIN_FLAG] else argv
+        if after[:1] not in (["install"], ["writetest"]):
+            die("%s applies only to install and writetest"
+                % SKIP_MODEL_CHECK_FLAG, EXIT_REFUSED)
+    if SKIP_MODEL_CHECK_FLAG in argv:
+        die("%s must be the FIRST argument (e.g. %s install FILE.ZD2); "
+            "nothing was sent to the pedal"
+            % (SKIP_MODEL_CHECK_FLAG, SKIP_MODEL_CHECK_FLAG), EXIT_REFUSED)
     # --free-margin-kb N, LEADING: the free-space margin override. Parsed
     # and floor-checked before anything else, so a too-low value is refused
     # with no pedal contact at all (file_session.UPLOAD_MARGIN_FLOOR).
     margin = None
     margin_kb = None
+    default_kb = floor_kb = None
     if argv and argv[0] == FREE_MARGIN_FLAG:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import file_session as fs
+        # read from the constants, never written out again below, so the
+        # messages can never drift from what the gate actually enforces
         floor_kb = fs.UPLOAD_MARGIN_FLOOR // 1024
+        default_kb = fs.UPLOAD_MARGIN // 1024
+        # every refusal here is a pre-contact refusal: die() with
+        # EXIT_REFUSED (2), as the module docstring promises to scripts
         if len(argv) < 2 or not argv[1].isdigit():
-            sys.exit("%s needs a whole number of KB (floor %d KB, default "
-                     "%d KB), e.g. %s 64 install FILE.ZD2"
-                     % (FREE_MARGIN_FLAG, floor_kb, fs.UPLOAD_MARGIN // 1024,
-                        FREE_MARGIN_FLAG))
+            die("%s needs a whole number of KB (floor %d KB, default "
+                "%d KB), e.g. %s 64 install FILE.ZD2"
+                % (FREE_MARGIN_FLAG, floor_kb, default_kb, FREE_MARGIN_FLAG),
+                EXIT_REFUSED)
         margin_kb = int(argv[1])
         if margin_kb * 1024 < fs.UPLOAD_MARGIN_FLOOR:
-            sys.exit("%s %d REFUSED: below the floor of %d KB. The margin "
-                     "covers the effect list an install rewrites (up to "
-                     "12,324 bytes), so it is never set lower. Nothing was "
-                     "sent to the pedal."
-                     % (FREE_MARGIN_FLAG, margin_kb, floor_kb))
+            die("%s %d is below the floor of %d KB. The margin covers the "
+                "effect list an install rewrites (up to 12,324 bytes), so "
+                "it is never set lower. Nothing was sent to the pedal."
+                % (FREE_MARGIN_FLAG, margin_kb, floor_kb), EXIT_REFUSED)
         margin = margin_kb * 1024
         argv = argv[2:]
         if not argv or argv[0] not in ("install", "writetest"):
-            sys.exit("%s applies only to install and writetest"
-                     % FREE_MARGIN_FLAG)
+            die("%s applies only to install and writetest"
+                % FREE_MARGIN_FLAG, EXIT_REFUSED)
     if not argv or argv[0] not in ("install", "uninstall", "writetest",
                                    "classify", "rescue"):
         sys.exit(__doc__)
@@ -854,7 +1417,24 @@ def main(argv):
     if len(argv) < 2:
         sys.exit(__doc__)
     path = argv[1]
-    dry = "--dry-run" in argv[2:]
+    rest = argv[2:]
+    dry = "--dry-run" in rest
+    # --expect-model MODEL: refuse unless the connected pedal is that model.
+    # Validated against the known-model table here, so a typo fails before
+    # any pedal contact instead of silently disabling the check.
+    expect_model = None
+    if "--expect-model" in rest:
+        i = rest.index("--expect-model")
+        if i + 1 >= len(rest):
+            die("--expect-model needs a MODEL (e.g. MS-70CDR+, MS-50G+, "
+                "MS-80IR+, MS-60B+)", EXIT_REFUSED)
+        expect_model = rest[i + 1]
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import pedal_common
+        known = pedal_common.known_model_names()
+        if expect_model.upper() not in {k.upper() for k in known}:
+            die("--expect-model %r is not a known model. Known: %s"
+                % (expect_model, ", ".join(known)), EXIT_REFUSED)
 
     allow, eid, name, reasons = classify(path)
 
@@ -891,16 +1471,27 @@ def main(argv):
     # sending bytes; checking here too means a dry run gives the verdict
     # and a real run refuses before any pedal contact.
     if op in ("install", "writetest"):
-        require_clean_envelope(path)
+        require_clean_envelope(path, skip_model_check)
+        require_load_limit(path, op, eid, name, announce=True)
     if op == "install":
         require_clean_zic(os.path.splitext(path)[0] + ".ZIC")
     if margin is not None:
         # the override is a deliberate act: say it and log it
         print("pedal_diy: free-space margin OVERRIDDEN to %d KB (default %d "
-              "KB, floor %d KB)" % (margin_kb, 100, 32))
+              "KB, floor %d KB)" % (margin_kb, default_kb, floor_kb))
         log(op, path, eid, name, "FREE-MARGIN-OVERRIDE %d KB" % margin_kb)
+    if skip_model_check:
+        # the override is a deliberate act: say it and log it
+        print("pedal_diy: %s given - the target checks only warn; every "
+              "other check stays on (%s)" % (SKIP_MODEL_CHECK_FLAG,
+                                             SKIP_MODEL_CHECK_DOC))
+        log(op, path, eid, name, "SKIP-MODEL-CHECK")
 
     if dry:
+        if op != "uninstall" and expect_model:
+            # the per-model target check needs the pedal's model; with
+            # --expect-model a dry run can give its verdict too
+            target_gate(path, skip=skip_model_check)(expect_model)
         print("pedal_diy: DRY-RUN - checks PASSED for %s (id 0x%08x, name '%s')"
               % (os.path.basename(path), eid, name))
         if op == "writetest":
@@ -911,10 +1502,19 @@ def main(argv):
             print("pedal_diy: would %s over one timeout-guarded connection, "
                   "validating the new effect list offline before any write."
                   % op)
+        if op == "uninstall":
+            # the dry run never touches the pedal, so it cannot read the
+            # patches; it says what the real run will do with them
+            print("pedal_diy: the real uninstall first reads every saved "
+                  "patch and the current patch (reads only), lists the saved "
+                  "patches that use this effect, and refuses if the current "
+                  "patch uses it.")
         log(op, path, eid, name, "DRY-RUN-OK")
         return EXIT_OK
 
-    return _run_transfer(op, path, eid, name, margin=margin)
+    return _run_transfer(op, path, eid, name, margin=margin,
+                         expect_model=expect_model,
+                         skip_model_check=skip_model_check)
 
 
 if __name__ == "__main__":

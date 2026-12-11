@@ -1,0 +1,25 @@
+{
+  "name": "Icon Gain",
+  "filename": "XXGAINIC",
+  "id": "07001050",
+  "author": "waveformer",
+  "version": "1.00",
+  "display": "ICON GAIN",
+  "badge": "SH",
+  "icon_frames": ["frame_small.pbm", "frame_large.pbm"],
+  "icon_invert": true,
+  "description": "The DIY Gain example with an icon of its own: the same kernel as effects/gain, and two icon frames drawn by tools/example_icon.py, a dark design.",
+  "dspload": 8,
+  "kernel": "../gain/gain.c",
+  "state_bytes": 16,
+  "scaffold": "cleanroom",
+  "params": [
+    {
+      "name": "Level",
+      "max": 100,
+      "default": 80,
+      "curve": "stock_vol",
+      "explanation": "Output level. 80 is unity gain, 100 is +3.5 dB."
+    }
+  ]
+}

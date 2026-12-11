@@ -1,7 +1,13 @@
 # A proposed per-author id scheme for DIY Zoom effects
 
-Every ZD2 effect carries a 32-bit id, and the pedal keys its whole effect
-catalog by that number. Two DIY effects that share an id cannot safely coexist
+Every ZD2 effect carries a 32-bit id in its file header, and the pedal keys
+its whole effect catalog by that number. A patch stores fewer bits: each
+effect slot holds an on/off bit and then the id, 29 bits wide on the MS Plus
+pedals (the classic MS pedals store 28). So on an MS Plus pedal the group
+byte, the top byte of the id, stays below `0x20`; the stock groups run from
+`0x01` to `0x1d`, and every id in this scheme fits.
+
+Two DIY effects that share an id cannot safely coexist
 on one pedal: a patch refers to an effect by its id alone, so it can no longer
 say which of the two it means. What the pedal actually does in that case is
 untested. Today every DIY author picks from the same small
@@ -20,10 +26,13 @@ id = (group << 24) | (byte98 << 16) | (index << 4) | variant
       top byte        third byte        bits 4..15     bits 0..3
 ```
 
-`group` picks the browser category. `index` is the position field, and it is
+`group` is the browser category (see [effect-ids.md](effect-ids.md)). `index`
+is the position field, and it is
 category-orthogonal: Zoom reuses each `low16` value across every group, so one
-range chosen in `index` is owned in every category at once. `variant` is a
-small slot for versions of one effect.
+range chosen in `index` is owned in every category at once. `variant` is the
+low four bits of the number. Give each effect one id of its own, the next free
+value in your range, and don't keep the low four bits for versions of it: that
+would use up a range sixteen times faster.
 
 Two facts open a free band on the MS Plus pedals. First, every stock effect
 keeps its `index` inside one byte and leaves `byte98 = 0`, so nothing stock
@@ -53,12 +62,17 @@ groups, so the same range holds your effects whatever the top byte is. The
 browser sorts each column by file order, not by id, so the value you choose
 creates no visible ordering; it is purely for avoiding collisions.
 
-The **group byte is set per target pedal.** Categories are numbered
+The **group byte follows the category numbering.** Categories are numbered
 differently on different models (the table is in
 [effect-ids.md](effect-ids.md)), so one fixed top byte cannot be
 category-correct everywhere. An effect that targets several models therefore
-gets one finished file per model. Each file carries that model's group byte in
-its id and that model's category name in its header and INFO chunk. The files
+gets one finished file per category numbering.
+Models that number their categories the same way share one file: the MS-50G+
+and MS-70CDR+ do (the table in effect-ids.md), so one file carries the right
+group byte for both. A model with a numbering of its
+own, such as the MS-60B+, gets a file of its own, with another group byte and
+therefore another id. Each file carries its numbering's group byte in its id
+and the matching category name in its header and INFO chunk. The files
 come from one compile, so the code inside is the same, and the
 author-and-effect part of the id stays the same. A single binary does not run on every pedal
 anyway (the format and ABI differ across families), so "universal" here means
@@ -70,9 +84,9 @@ Nothing below `low16 0x2000` is ever distributed. The playground is
 `low16 0x1000`-`0x13ff`: use it freely on your own pedal, reuse the same
 numbers across experiments, but **do not distribute anything from it.** Before
 you hand an effect to someone else, give it an id in your author range. (The
-older `0x0f00` page works too, but Zoom occupies both ends of it, `0x0f00` =
-LINE SEL and `0x0ff0` = the built-in BPM module, so `0x1000`-`0x13ff` is
-cleaner.)
+older `0x0f00` page is still accepted (the installer takes all of it, the
+build tool `0x0f07`-`0x0fff`), but Zoom occupies both ends of it, `0x0f00` =
+LINE SEL and `0x0ff0` = the built-in BPM module, so use `0x1000`-`0x13ff`.)
 
 `low16 0x1400`-`0x1fff` is reserved. Do not pick ids from it.
 
@@ -169,6 +183,7 @@ you share anything. They carry the SFX group byte `0x07` for the MS-70CDR+:
 | WfSplit | `WFSPLIT` | `07001010` | `0x1010` |
 | WfMerge | `WFMERGE` | `07001020` | `0x1020` |
 | WfSwap | `WFSWAP` | `07001030` | `0x1030` |
+| Icon Gain | `XXGAINIC` | `07001050` | `0x1050` |
 
 The filenames follow the prefix convention above: the gain example is a
 playground scratch effect, so it wears the `XX` marker; the routing three
@@ -184,6 +199,7 @@ that will not collide with anyone else's.
 
 The scheme and the `effect-authors.json` format are my own work, MIT-licensed
 like the rest of this repo. That no stock effect uses an id at `low16 0x2000`
-or above comes from surveying the public Zoom catalogs. Reserving space above
+or above comes from surveying the public Zoom catalogs. The patch id widths
+come from zoom-explorer's patch reader (ZoomPatch.ts). Reserving space above
 the sort index is not a new idea: ELynx's ZDL-era work reserves a sort index
 of its own, and this is its wider-format sibling.

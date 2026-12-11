@@ -4,25 +4,31 @@
 Every section of a ZD2 container (ICON/TXJ1/TXE1/INFO/DATA/PRMJ/PRME) is
 TAG + u32 length + payload. The fixed header's non-identity fields follow
 the stock corpus exactly: offset 4 carries the constant 120 (it is never a
-file length) and offset 12 the target bitfield (0x0090 on the MS-70CDR+,
-the value 145 of its 149 stock effects carry). Three further fields have
-undecoded meaning:
+file length) and offset 12 the target bitfield, which depends on the pedal
+model the effect is built for (MODEL_TARGETS below: 0x0090 for the MS-50G+
+and MS-70CDR+, 0x00a0 for the MS-60B+, 0x0290 for the MS-80IR+). The group
+name string at offset 111 depends on the model too (MODEL_GROUP_NAMES).
+Three further fields have undecoded meaning:
 
     unknown  @16     73 bytes   a sparse flag block; 66 of the bytes are zero
                                 in every stock effect
-    unknown4 @122     3 bytes   an effect-category tag (opaque encoding)
+    unknown4 @122     3 bytes   an effect-category tag, one value per kind
+                                of effect, the same on every model
     unknown5 trailer 16 bytes   not covered by the CRC
 
-This tool ships all three ZEROED. That configuration is hardware-proven: an
+This tool ships @16 and the trailer ZEROED, and @122 zeroed too except in a
+build for the MS-60B+, which carries the stock value for the effect's kind
+(MODEL_CATEGORY_TAGS). The all-zero configuration is hardware-proven: an
 effect with all three fields zeroed loads, runs, takes knob edits, bypasses
 and survives chain edits on an MS-70CDR+ (firmware 1.20). Proven for a simple
 SFX-class effect; other effect classes are extrapolation until tested. The
-pedal's own browser categorises an effect by its id group, not by the zeroed
-tag. One cosmetic caveat: Guitar Lab may not list such an effect in its
+pedal's own browser categorises an effect by its group byte @95, not by the
+zeroed tag. One cosmetic caveat: Guitar Lab may not list such an effect in its
 browser and may show a blank icon in its edit window (params still editable
 there), and that may be true of any DIY effect, not just zeroed ones.
 
-Because the fields are zero, a built container carries no bytes from any
+Apart from the three @122 bytes of an MS-60B+ build (a value from a nine-row
+table, one per kind of effect), a built container carries no bytes from any
 Zoom file at all; see docs/ip-and-licensing.md.
 
 tools/zd2_make_effect.py uses build_template() from here to synthesize the
@@ -43,6 +49,7 @@ Usage (from the repo root):
 import argparse
 import pathlib
 import sys
+from typing import Optional
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # zoom-zt2 sits at the repo root; fall back to the working directory so the
@@ -60,11 +67,120 @@ OPAQUE_HEADER_73 = bytes(73)
 OPAQUE_CATEGORY_3 = bytes(3)
 OPAQUE_TRAILER_16 = bytes(16)
 
-# Effect groups: the id's top byte, and the group name string the container
-# carries. Same table as zoom-zt2's grammar and docs/effect-ids.md.
-GROUP_NAMES = {1: "DYNAMICS", 2: "FILTER", 3: "DRIVE", 4: "AMP",
-               5: "CABINET", 6: "MODULATION", 7: "SFX", 8: "DELAY",
-               9: "REVERB", 11: "PEDAL"}
+# Effect groups, per model: the table lives in model_groups.py (no
+# dependencies), so the installer reads the same table without needing
+# this builder's crcmod and zoom-zt2.
+from model_groups import MODEL_GROUP_NAMES  # noqa: E402
+
+# The target word at offset 12, per model. The MS-50G+, MS-70CDR+ and
+# MS-80IR+ rows are values effects of this builder have run with on a
+# pedal of that model (for the MS-80IR+, files whose target was set by
+# hand after the build). The MS-60B+ row is the value Zoom's own MS-60B+
+# effects carry; the gain example built with it has run on one MS-60B+.
+#   ms-50g+, ms-70cdr+  0x0090  the value nearly every stock effect of
+#                               these two models carries
+#   ms-80ir+            0x0290  the value 14 of that model's 40 stock files
+#                               carry: its own bit 0x0200 (on all 40) plus
+#                               the 0x0080 bit the installer requires
+#   ms-60b+             0x00a0  84 of the 98 stock MS-60B+ files (the other
+#                               14, the bass amps among them, carry 0x0080)
+MODEL_TARGETS = {
+    "ms-50g+":   0x0090,
+    "ms-70cdr+": 0x0090,
+    "ms-80ir+":  0x0290,
+    "ms-60b+":   0x00a0,
+}
+# The three bytes at offset 122, per model and group: the value the stock
+# files of that model carry for the group. The stock files use nine values,
+# one per kind of effect, the same on every model; a user reads them as a
+# colour (stomphacks issue #3). A model with no row here, and a group its
+# row does not list, gets 00 00 00, which every effect of this builder
+# tested on the MS-50G+, MS-70CDR+ and MS-80IR+ carries. The MS-60B+ row
+# lists the groups whose stock files carry ONE value (SFX: five files, a
+# sixth carries 00 00 00). PREAMP and PITCH SHIFT are left out: their stock
+# files carry two values.
+MODEL_CATEGORY_TAGS = {
+    "ms-60b+": {1: "3d258e", 2: "6b1687", 3: "ae0158", 5: "f80040",
+                6: "ff8c00", 8: "ffe500", 9: "ffe500", 10: "b2db11",
+                11: "1b9850"},
+}
+DEFAULT_MODEL = "ms-70cdr+"
+# The default model's table under the old name.
+GROUP_NAMES = MODEL_GROUP_NAMES[DEFAULT_MODEL]
+
+
+# The bit every stock effect of a model has set in its target word: the
+# same table the installer (tools-pedal/pedal_diy.py) uses to refuse a file
+# without the connected model's bit. A manifest "target" must keep its
+# model's bit, so a build for the MS-80IR+ may say 0x0200 (a file only an
+# MS-80IR+ takes) instead of 0x0290. A model with no row here builds only
+# with an explicit "target", and with a warning: the installer has no rule
+# for it and refuses the file unless --skip-model-check is given.
+MODEL_OWN_BIT = {
+    "ms-50g+":   0x0080,
+    "ms-60b+":   0x0080,
+    "ms-70cdr+": 0x0080,
+    "ms-80ir+":  0x0200,
+}
+
+
+def model_target(model: str = DEFAULT_MODEL,
+                 target: Optional[int] = None) -> int:
+    """The target word a build for `model` carries: the manifest's own
+    `target` if it gives one, else the model's MODEL_TARGETS row. Raises
+    ValueError for a `target` without the model's MODEL_OWN_BIT bit, and for
+    a model with no row and no `target` (refused, never guessed)."""
+    if target is not None:
+        if not 0 < target <= 0xFFFF:
+            raise ValueError(f"target 0x{target:x} is out of range "
+                             f"(0x0001..0xffff)")
+        bit = MODEL_OWN_BIT.get(model.lower())
+        if bit is not None and not target & bit:
+            raise ValueError(f"target 0x{target:04x} does not have bit "
+                             f"0x{bit:04x} set, which every stock {model} "
+                             f"effect has; the installer refuses such a "
+                             f"file on an {model}")
+        return target
+    t = MODEL_TARGETS.get(model.lower())
+    if t is None:
+        raise ValueError(f"no target word for model {model!r} "
+                         f"(known: {sorted(MODEL_TARGETS)}); give the "
+                         f"manifest a \"target\" line to build for it anyway")
+    return t
+
+
+def target_warnings(model: str) -> list:
+    """What a build for `model` must warn about: a model the installer
+    has no target rule for (no MODEL_OWN_BIT row)."""
+    if model.lower() in MODEL_OWN_BIT:
+        return []
+    return [f"the installer (tools-pedal/pedal_diy.py) has no target rule "
+            f"for an {model} and refuses this file there unless "
+            f"--skip-model-check is given (SAFETY.md); no build of these "
+            f"tools has run on an {model}"]
+
+
+def group_name(group: int, model: str = DEFAULT_MODEL) -> str:
+    """The offset-111 group name a stock file of `model` carries for
+    `group`; raises ValueError for an unknown model or a group that model
+    does not have (refused, never guessed)."""
+    table = MODEL_GROUP_NAMES.get(model.lower())
+    if table is None:
+        raise ValueError(f"unknown model {model!r} "
+                         f"(known: {sorted(MODEL_GROUP_NAMES)})")
+    name = table.get(group)
+    if name is None:
+        raise ValueError(f"group {group} has no category on the {model}: "
+                         f"its groups are {sorted(table)} "
+                         f"(docs/effect-ids.md)")
+    return name
+
+
+def category_tag(group: int, model: str = DEFAULT_MODEL) -> bytes:
+    """The three bytes a build for `model` carries at offset 122 for
+    `group`: the model's MODEL_CATEGORY_TAGS value, else 00 00 00."""
+    tag = MODEL_CATEGORY_TAGS.get(model.lower(), {}).get(group)
+    return bytes.fromhex(tag) if tag else OPAQUE_CATEGORY_3
 
 # The standard DIY icon geometry: two frames, 72x97 (browser tile) and
 # 102x128 (edit view). The container's ICON section carries one 72x97 frame.
@@ -137,7 +253,9 @@ def build_zd2(*, blob: bytes, name: str, groupname: str, group: int, eid: int,
     c.name = name
     c.namepad = bytes(10 - len(name))
     c.groupname = groupname
-    c.grouppad = bytes(10 - len(groupname))
+    # the build pads the name to its 11 bytes; an 11-character name
+    # ("PITCH SHIFT" on the MS-60B+) fills them with no NUL, as in stock
+    c.grouppad = bytes(max(0, 10 - len(groupname)))
     c.unknown4 = category3
 
     # TXE1's description is an IfThenElse gated on a Peek. On BUILD a Peek
@@ -173,16 +291,31 @@ def build_zd2(*, blob: bytes, name: str, groupname: str, group: int, eid: int,
     return bytes(raw)
 
 
-def verify_envelope(raw: bytes) -> None:
+def verify_envelope(raw: bytes, model: Optional[str] = None,
+                    target: Optional[int] = None) -> list:
     """Assert the stock-corpus envelope invariants on a built container;
-    raises ValueError on violation.
+    raises ValueError on violation, and returns the warnings to print.
 
-    Every stock ZD2 satisfies these, and the installer refuses to upload a
-    file that does not (pedal_diy check_envelope). Checking at build time
-    too catches a builder regression the moment it happens, not at the
-    pedal.
+    With `model`, the file must also carry exactly that model's target word
+    (model_target: the manifest's `target` if it gives one, else
+    MODEL_TARGETS), the group name that model's table gives its group
+    byte, and the bytes @122 category_tag() gives it. A file built for the
+    MS-80IR+ that says 0x0090, or "MODULATION" for its group 6, says it is
+    for another pedal, and fails the build.
+
+    The target must have bit 0x0080 or bit 0x0200 set, as the installer
+    requires; for a model with no MODEL_OWN_BIT row that is a warning
+    (target_warnings), not an error.
+
+    Every stock ZD2 satisfies the model-free checks, and the installer
+    refuses to upload a file that does not (pedal_diy check_envelope).
+    Checking at build time too catches a builder regression the moment it
+    happens, not at the pedal.
     """
-    errs = []
+    errs, warns = [], []
+    unruled = model is not None and model.lower() not in MODEL_OWN_BIT
+    if model is not None:
+        warns += target_warnings(model)
     if len(raw) < 144 or raw[:4] != b"ZDLF":
         errs.append("bad magic or truncated")
     else:
@@ -191,14 +324,39 @@ def verify_envelope(raw: bytes) -> None:
                         % int.from_bytes(raw[4:8], "little"))
         if int.from_bytes(raw[8:12], "little") != crc32_zd2(raw):
             errs.append("checksum does not validate")
-        if not int.from_bytes(raw[12:16], "little") & 0x0080:
-            errs.append("target 0x%04x lacks the MS Plus family bit 0x0080"
-                        % int.from_bytes(raw[12:16], "little"))
+        if not int.from_bytes(raw[12:16], "little") & (0x0080 | 0x0200):
+            msg = ("target 0x%04x has neither bit 0x0080 nor bit 0x0200, "
+                   "so the installer refuses it"
+                   % int.from_bytes(raw[12:16], "little"))
+            (warns if unruled else errs).append(msg)
+        if model is not None:
+            try:
+                want_t = model_target(model, target)
+                want_g = group_name(raw[95], model)
+            except ValueError as e:
+                errs.append(str(e))
+            else:
+                got_t = int.from_bytes(raw[12:16], "little")
+                if got_t != want_t:
+                    errs.append("target 0x%04x is not the %s's 0x%04x"
+                                % (got_t, model, want_t))
+                got_g = raw[111:122].split(b"\x00", 1)[0].decode(
+                    "ascii", "replace")
+                if got_g != want_g:
+                    errs.append("group name %r is not the %s's %r for "
+                                "group %d" % (got_g, model, want_g, raw[95]))
+                want_c = category_tag(raw[95], model)
+                if raw[122:125] != want_c:
+                    errs.append("bytes @122 are %s, not the %s's %s for "
+                                "group %d" % (raw[122:125].hex(), model,
+                                              want_c.hex(), raw[95]))
         if raw[93:95] != b"\x00\x00" or raw[125:128] != b"\x00\x00\x00":
             errs.append("constant-zero header bytes (@93..94 / @125..127) "
                         "are not zero")
         if raw[95] != raw[99]:
-            errs.append("group byte @95 does not match the id's top byte")
+            errs.append("group byte @95 (the browser group) does not match "
+                        "the id's top byte @99 (Zoom's convention, which "
+                        "these tools keep)")
         nm = raw[100:111]
         if nm[0] == 0 or not all(0x20 <= b < 0x7F
                                  for b in nm.split(b"\x00", 1)[0]):
@@ -219,6 +377,7 @@ def verify_envelope(raw: bytes) -> None:
     if errs:
         raise ValueError("container envelope out of invariant: "
                          + "; ".join(errs))
+    return warns
 
 
 def verify_zic(raw: bytes) -> None:
@@ -256,24 +415,33 @@ def verify_zic(raw: bytes) -> None:
                          + "; ".join(errs))
 
 
-def build_template(*, name: str, eid: int, version: str = "1.00") -> bytes:
+def build_template(*, name: str, eid: int, version: str = "1.00",
+                   model: str = DEFAULT_MODEL,
+                   target: Optional[int] = None) -> bytes:
     """The container template zd2_make_effect.py packs a build into.
 
     Every section the finalize step later rewrites (identity, PRME/PRMJ,
     TXE1/TXJ1, ICON pixels, INFO, DATA) is present with a placeholder, so
     the pipeline's existing pack-and-finalize flow works unchanged; it
-    just starts from a container that contains nothing from Zoom.
+    just starts from a container that contains nothing from Zoom. `model`
+    picks the group name (MODEL_GROUP_NAMES), the target word
+    (MODEL_TARGETS) and the bytes at offset 122 (MODEL_CATEGORY_TAGS); the
+    finalize step keeps all three. An unknown model, a group the model
+    lacks, or a model with no target row raises ValueError. `target` is the
+    manifest's own choice (model_target).
     """
     group = (eid >> 24) & 0xFF
-    groupname = GROUP_NAMES.get(group)
-    if groupname is None:
-        raise ValueError(f"id 0x{eid:08x}: group {group} has no known name "
-                         f"(known: {sorted(GROUP_NAMES)})")
+    try:
+        groupname = group_name(group, model)
+        target = model_target(model, target)
+    except ValueError as e:
+        raise ValueError(f"id 0x{eid:08x}: {e}") from None
     placeholder = b'{  \r\n\t"Parameters":[  \r\n\r\n\t]\r\n}'
     return build_zd2(
         blob=b"\x7fELF" + bytes(60),          # stand-in; the pack replaces it
         name=name[:10], groupname=groupname, group=group, eid=eid,
-        version=version,
+        version=version, target=target,
+        category3=category_tag(group, model),
         icon=bytes(ICON_TILE_BYTES),          # blank tile; finalize swaps in
         txe1="-",                             # the drawn frame by size match
         txj1=b"-\0",
@@ -409,6 +577,152 @@ def selftest() -> int:
                         ("the 3 opaque fields are all zero", t_zero),
                         ("@4 = 120 and target = 0x0090, the stock-corpus "
                          "constants", t_env)):
+        print(f"      {'PASS' if good else 'FAIL'}: {label}")
+        ok &= good
+
+    # --- group names and target words per model -----------------------------
+    def refused(fn):
+        try:
+            fn()
+            return False
+        except ValueError:
+            return True
+
+    def env_refused(raw, model, target=None):
+        try:
+            verify_envelope(raw, model, target)
+            return False
+        except ValueError:
+            return True
+
+    def retarget(raw: bytes, target: int) -> bytes:
+        b = bytearray(raw)
+        b[12:14] = target.to_bytes(2, "little")
+        b[8:12] = crc32_zd2(bytes(b)).to_bytes(4, "little")
+        return bytes(b)
+
+    def retag(raw: bytes, tag: bytes) -> bytes:
+        b = bytearray(raw)
+        b[122:125] = tag
+        b[8:12] = crc32_zd2(bytes(b)).to_bytes(4, "little")
+        return bytes(b)
+
+    g4 = zoomzt2.ZD2.parse(build_template(name="G4", eid=0x04001000,
+                                          model="ms-50g+"))
+    tdef = build_template(name="Tdef", eid=0x06001000)
+    t80 = build_template(name="T80", eid=0x06001000, model="ms-80ir+")
+    a80 = build_template(name="A80", eid=0x04001000, model="ms-80ir+")
+    o80 = build_template(name="O80", eid=0x06001000, model="ms-80ir+",
+                         target=0x0200)
+    p80 = zoomzt2.ZD2.parse(t80)
+    print("\nMODEL group names and target words per pedal model")
+    for label, good in (
+            ("group 4 is PREAMP on the MS-50G+ (never AMP)",
+             group_name(4, "ms-50g+") == "PREAMP"
+             and g4.groupname == "PREAMP"),
+            ("DRIVE (3) and PREAMP (4) are groups on the MS-70CDR+ too",
+             group_name(3) == "DRIVE" and group_name(4) == "PREAMP"),
+            ("a group the model lacks is refused (5 and 11 on the "
+             "MS-70CDR+)",
+             refused(lambda: group_name(5))
+             and refused(lambda: group_name(11))),
+            ("an unknown model is refused, in the template too",
+             refused(lambda: group_name(4, "ms-9z+"))
+             and refused(lambda: build_template(name="X", eid=0x06001000,
+                                                model="ms-9z+"))),
+            ("the default template says target 0x0090 and MODULATION for "
+             "group 6",
+             int.from_bytes(tdef[12:16], "little") == 0x0090
+             and zoomzt2.ZD2.parse(tdef).groupname == "MODULATION"),
+            ("an MS-80IR+ template says target 0x0290 and TOOL for group 6, "
+             "AMP for group 4",
+             int.from_bytes(t80[12:16], "little") == 0x0290
+             and p80.groupname == "TOOL"
+             and zoomzt2.ZD2.parse(a80).groupname == "AMP"),
+            ("a group the MS-80IR+ lacks is refused (7 is SFX elsewhere)",
+             refused(lambda: build_template(name="S", eid=0x07001000,
+                                            model="ms-80ir+"))),
+            ("both pass the model-free envelope check; each passes its own "
+             "model's",
+             not env_refused(t80, None) and not env_refused(tdef, None)
+             and not env_refused(t80, "ms-80ir+")
+             and not env_refused(tdef, "ms-70cdr+")),
+            ("a 0x0090 file is refused as an MS-80IR+ build, and a 0x0290 "
+             "file as an MS-70CDR+ build",
+             env_refused(tdef, "ms-80ir+") and env_refused(t80, "ms-70cdr+")),
+            ("an MS-80IR+ file whose target lost 0x0200 is refused by the "
+             "model check (its checksum is valid)",
+             not env_refused(retarget(t80, 0x0090), None)
+             and env_refused(retarget(t80, 0x0090), "ms-80ir+")),
+            ("a manifest target 0x0200 builds an MS-80IR+-only file that "
+             "passes the model-free check and its own model's (with that "
+             "target), with no warning",
+             int.from_bytes(o80[12:16], "little") == 0x0200
+             and not env_refused(o80, None)
+             and verify_envelope(o80, "ms-80ir+", 0x0200) == []),
+            ("that file is refused as an MS-80IR+ build without the target "
+             "(0x0290 expected) and as an MS-70CDR+ build",
+             env_refused(o80, "ms-80ir+") and env_refused(o80, "ms-70cdr+")),
+            ("a manifest target without the model's own bit is refused "
+             "(0x0090 for the MS-80IR+, 0x0200 for the MS-70CDR+), and so "
+             "is 0 and a value above 0xffff",
+             refused(lambda: build_template(name="X", eid=0x06001000,
+                                            model="ms-80ir+", target=0x0090))
+             and refused(lambda: build_template(name="X", eid=0x06001000,
+                                                target=0x0200))
+             and refused(lambda: model_target("ms-80ir+", 0))
+             and refused(lambda: model_target("ms-80ir+", 0x10200))),
+            ("a model the installer has no rule for gets a warning",
+             target_warnings("ms-80ir+") == []
+             and len(target_warnings("ms-200d+")) == 1)):
+        print(f"      {'PASS' if good else 'FAIL'}: {label}")
+        ok &= good
+
+    # --- the MS-60B+: its own target, group table and @122 tags --------------
+    f60 = build_template(name="F60", eid=0x02001000, model="ms-60b+")
+    p60 = build_template(name="P60", eid=0x07001000, model="ms-60b+")
+    a60 = build_template(name="A60", eid=0x05001000, model="ms-60b+")
+    f70 = build_template(name="F70", eid=0x02001000)
+    print("\nMS-60B+ target, group names and @122 tags")
+    for label, good in (
+            ("an MS-60B+ template says target 0x00a0, FILTER for group 2, "
+             "and carries 6b1687 @122",
+             int.from_bytes(f60[12:16], "little") == 0x00a0
+             and zoomzt2.ZD2.parse(f60).groupname == "FILTER"
+             and f60[122:125] == bytes.fromhex("6b1687")),
+            ("it round-trips byte-exact and its CRC validates",
+             zoomzt2.ZD2.build(zoomzt2.ZD2.parse(f60)) == f60
+             and int.from_bytes(f60[8:12], "little") == crc32_zd2(f60)),
+            ("group 7 is PITCH SHIFT, its 11 bytes unterminated as in "
+             "stock, and carries 00 00 00 (two stock values); group 5 is "
+             "BASS AMP and carries f80040",
+             zoomzt2.ZD2.parse(p60).groupname == "PITCH SHIFT"
+             and p60[111:122] == b"PITCH SHIFT"
+             and zoomzt2.ZD2.parse(a60).groupname == "BASS AMP"
+             and p60[122:125] == bytes(3)
+             and a60[122:125] == bytes.fromhex("f80040")),
+            ("every other model's builds keep @122 zero",
+             all(category_tag(g, mdl) == bytes(3)
+                 for mdl in ("ms-50g+", "ms-70cdr+", "ms-80ir+")
+                 for g in range(256))
+             and f70[122:125] == bytes(3) and t80[122:125] == bytes(3)),
+            ("every tag is a row of the nine-value category table",
+             all(t in ("3d258e", "6b1687", "ae0158", "d3014c", "f80040",
+                       "ff8c00", "ffe500", "b2db11", "1b9850")
+                 for tags in MODEL_CATEGORY_TAGS.values()
+                 for t in tags.values())),
+            ("it passes the model-free check and its own model's",
+             not env_refused(f60, None) and not env_refused(f60, "ms-60b+")
+             and not env_refused(a60, "ms-60b+")),
+            ("an MS-60B+ file is refused as an MS-70CDR+ build, and a "
+             "guitar file as an MS-60B+ build",
+             env_refused(f60, "ms-70cdr+") and env_refused(f70, "ms-60b+")),
+            ("an MS-60B+ file whose @122 tag was zeroed, or a guitar file "
+             "given one, is refused by the model check (checksum valid)",
+             env_refused(retag(f60, bytes(3)), "ms-60b+")
+             and not env_refused(retag(f60, bytes(3)), None)
+             and env_refused(retag(f70, bytes.fromhex("6b1687")),
+                             "ms-70cdr+"))):
         print(f"      {'PASS' if good else 'FAIL'}: {label}")
         ok &= good
 

@@ -1,0 +1,24 @@
+{
+  "name": "DIY Gain",
+  "filename": "XXGAIN60",
+  "id": "09001000",
+  "author": "waveformer",
+  "model": "ms-60b+",
+  "version": "1.00",
+  "display": "DIY GAIN",
+  "badge": "SH",
+  "description": "The DIY Gain example built for the MS-60B+: the same kernel as effects/gain, filed under SFX, which is group 9 on that pedal (group 7 there is PITCH SHIFT).",
+  "dspload": 8,
+  "kernel": "../gain/gain.c",
+  "state_bytes": 16,
+  "scaffold": "cleanroom",
+  "params": [
+    {
+      "name": "Level",
+      "max": 100,
+      "default": 80,
+      "curve": "stock_vol",
+      "explanation": "Output level. 80 is unity gain, 100 is +3.5 dB."
+    }
+  ]
+}

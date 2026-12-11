@@ -17,7 +17,8 @@ Magic `ZDLF` (yes, ZD2 files start with the bytes "ZDLF"), then a header,
 then a sequence of tagged sections, each `4-byte TAG` + `uint32le length` +
 payload.
 
-Header fields, in order:
+Header fields, in order, with their offsets (checked on the stock
+`BITCRUSH.ZD2` of the MS-70CDR+):
 
 * `"ZDLF"` magic (4 bytes)
 * `length` (uint32le)
@@ -26,12 +27,20 @@ Header fields, in order:
   Named bits are in zoomzt2.py's `targets` BitStruct (e.g. `ms-50g+` =
   0x0080).
 * 73 unknown bytes
-* `version` (4 ascii chars, e.g. "1.00")
-* `group` (1 byte)
-* `id` (uint32le), see [effect-ids.md](effect-ids.md)
-* `name` (padded CString, 11 bytes)
-* `groupname` (padded CString, 11 bytes)
-* 3 unknown bytes
+* `version` at `0x59` (4 ascii chars, e.g. "1.00"), then two zero bytes
+* `group` at `0x5F` (1 byte): the group the effect shows up under in the
+  pedal's browser. This byte, just before the id, is the one the pedal
+  uses for the browser column, not the id's top byte (see "How ids are
+  structured" in [effect-ids.md](effect-ids.md))
+* `id` at `0x60` to `0x63` (uint32le, so its top byte is at `0x63`), see
+  [effect-ids.md](effect-ids.md). In every stock file the id's top byte
+  equals the group byte at `0x5F`. That is a convention, not something the
+  pedal checks, but keep the two equal: the tools here do
+* `name` at `0x64` (padded CString, 11 bytes)
+* `groupname` at `0x6F` (padded CString, 11 bytes)
+* 3 bytes at `0x7A` (offset 122), one value per kind of effect in the
+  stock files (see "Building for a pedal model" in
+  [building-effects.md](building-effects.md))
 
 Sections, in order (confirmed by hex inspection of stock effects):
 
@@ -94,8 +103,11 @@ for you from the manifest's `display` string).
 * `.ZIR`: impulse-response file, only for IR-based effects
   (`convert_zir.py`).
 * `FLST_SEQ.ZT2`: not a companion of one effect but the pedal's on-device
-  effect list; installing an effect requires adding it there, which
-  zoomzt2.py's `--install` flow does.
+  effect list; installing an effect requires adding it there. The list is
+  split into group sections, and an effect's entry belongs in the section
+  of its group byte at `0x5F`. zoom-zt2's list code files an entry by the
+  id's top byte instead, so the installer here refuses a file whose two
+  bytes differ.
 
 ## The DATA blob
 
@@ -120,5 +132,8 @@ proceed on a byte-exact result.
   undecoded (the build pipeline ships the undecoded fields zeroed, which
   is hardware-proven to load and run; see the release-checklist caveat
   in [ip-and-licensing.md](ip-and-licensing.md)).
-* The MS-70CDR+ bit in the `target` bitfield is inferable from stock
-  files; document it explicitly here once double-checked.
+* The `target` bitfield: this release builds `0x0090` for the MS-50G+ and
+  MS-70CDR+, `0x00a0` for the MS-60B+ and `0x0290` for the MS-80IR+ (see
+  "Building for a pedal model" in
+  [building-effects.md](building-effects.md)); what each single bit means
+  is not worked out.

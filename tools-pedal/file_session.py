@@ -2,10 +2,10 @@
 """file_session.py - a fail-safe engine for the pedal's SysEx file API.
 
 This module exists because of a destroyed pedal: on 2026-07-17 an install
-hung mid-transfer on a blocking MIDI read with no timeout, and the
-power-cycle that followed left the pedal permanently unable to boot, its
-boot code hanging on the half-written internal filesystem. Full account:
-SAFETY.md "An interrupted file transfer can brick".
+hung mid-transfer on a blocking MIDI read with no timeout, and the pedal
+never booted again after the power-cycle that followed (the likely reading:
+its boot code hangs on the half-written internal filesystem). Full account:
+SAFETY.md "An invalid ZD2 file can brick your pedal too".
 
 So this engine treats every pedal file WRITE as brick-capable until it has
 completed AND been read back AND the file session is closed, and it enforces
@@ -29,9 +29,11 @@ that with five mechanical layers (not procedures - code):
      It only reads (`60 29`); a refusal writes nothing.
 
 If, after all that, the engine still cannot verify the pedal is safe, it
-prints an impossible-to-miss DO-NOT-POWER-CYCLE banner and exits with a
-distinct code. A pedal wedged mid-transfer is RECOVERABLE while it stays
-powered; the reboot is what commits the corruption.
+prints an impossible-to-miss TRANSFER UNRESOLVED banner and exits with a
+distinct code. The banner says to run the rescue before anything else: a
+power-cycle ends that attempt. It also says what is not known: no recovery
+from this state has ever succeeded, and staying powered is not proven to
+save the pedal.
 
 Why `replace_flst` is not a true atomic swap: the known file API (the exact
 command set zoomzt2.py uses, which is all anyone has confirmed on hardware)
@@ -82,6 +84,27 @@ FLST_NAME = "FLST_SEQ.ZT2"
 BLOCK = 512                  # upload block size, as zoomzt2 uses
 RECV_TIMEOUT = 5.0           # normal replies arrive in milliseconds
 ABORT_TIMEOUT = 2.0          # per-receive budget during a clean abort
+# How MidoTransport.recv waits: for the first RECV_SPIN seconds of a wait it
+# polls without sleeping, after that it sleeps RECV_POLL_SLEEP between polls.
+# Sleeping from the first empty poll on (the poll straight after a send is
+# always empty) made every round trip take at least 2 ms. Neither number
+# touches a timeout: a wait still ends at its deadline.
+RECV_SPIN = 0.005
+RECV_POLL_SLEEP = 0.002
+# The file API has no correlation ids: a reply belongs to a message only by
+# ORDER. So a reply that arrives LATE (after the engine stopped waiting for
+# it) would be taken for the answer to the NEXT message, and every receive
+# of the session after it would be one reply behind. FileSession._drain
+# reads and discards whatever still arrives until the port has been quiet
+# for DRAIN_QUIET, or for DRAIN_LIMIT in all, at the places where the
+# engine goes on after a timeout: after the recovery poll of _ack_or_poll,
+# after a status poll that _status_note passes over, and at the start and
+# the end of abort(). It sends nothing. A reply later than that can still
+# shift the pairing; only a correlation id could prevent it. Not seen on a
+# pedal so far (the slowest reply on record took 0.98 s, against
+# RECV_TIMEOUT 5 s).
+DRAIN_QUIET = 0.25
+DRAIN_LIMIT = 2.0
 FLST_WRITE_ATTEMPTS = 3      # retries of the critical effect-list rewrite
 DISK_MARGIN = 4096           # required free bytes beyond the FLST size
 # Free bytes that must REMAIN on the pedal after an effect upload. The
@@ -95,15 +118,17 @@ UPLOAD_MARGIN = 100 * 1024
 # The margin covers the effect list that an install REWRITES (8,502 bytes,
 # up to 12,324 on a factory-fresh MS-70CDR+), so a margin like 10 KB would
 # sit below the thing it protects. 32 KB is about 2.5 times the largest
-# list plus one 4 KB block. check_upload_space() refuses a smaller margin
+# list plus one allocation unit. check_upload_space() refuses a smaller margin
 # before it reads anything from the pedal; pedal_diy refuses it before any
 # pedal contact.
 UPLOAD_MARGIN_FLOOR = 32 * 1024
-# Each file is assumed to take whole 4 KB blocks of storage (inferred: the
-# backups of two pedals fit their ~6 MB only with 4 KB rounding). Rounding
-# UP keeps the check on the safe side whatever the true block size below
-# 4 KB.
-ALLOC_UNIT = 4096
+# The pedal counts file space in units of 4,090 bytes: a file takes
+# ceil(size / 4090) of them. Measured from backups: the free space the pedal
+# reports equals its disk size, 1,517 units, minus the units of its files,
+# to the byte, on an MS-70CDR+ in three states and on an MS-50G+. (4096,
+# the figure used before, came out up to 4,084 bytes short for a file just
+# over a whole number of units.)
+ALLOC_UNIT = 4090
 
 
 class TransferError(Exception):
@@ -126,17 +151,30 @@ class FlstBaselineChanged(TransferError):
         self.current = current
 
 
+class SpaceRefused(TransferError):
+    """The free-space gate refused the upload (too little room, or a
+    margin below the floor). Raised before any write, so the unwind turns
+    it into RefusedBeforeWrite."""
+
+
 class TransferAborted(Exception):
     """The operation failed BUT the pedal was verified back in a safe
     state: file session closed, effect list confirmed byte-identical to
     the expected baseline. Nothing needs rescuing; retry when ready."""
 
 
+class RefusedBeforeWrite(TransferAborted):
+    """A refusal after reads only: nothing was written (the file is
+    already on the pedal, or there is not enough free space). A
+    TransferAborted, so every caller that handles an abort still does;
+    pedal_diy reports it as a refusal (exit 2), not a failure (exit 3)."""
+
+
 class PedalUnresolved(Exception):
     """The operation failed AND the engine could NOT verify the pedal is
-    safe. The DO-NOT-POWER-CYCLE banner has been printed by the time this
-    reaches the caller. The pedal must stay powered until a rescue
-    (clean close + effect-list verification) succeeds."""
+    safe. The TRANSFER UNRESOLVED banner has been printed by the time this
+    reaches the caller. The rescue (clean close + effect-list verification)
+    comes before any power-cycle, because a power-cycle ends that attempt."""
 
 
 # ---------------------------------------------------------------- codecs
@@ -209,14 +247,18 @@ class MidoTransport:
         self.outport.send(mido.Message("sysex", data=list(payload)))
 
     def recv(self, timeout):
-        deadline = time.monotonic() + timeout
+        start = time.monotonic()
+        deadline = start + timeout
         while time.monotonic() < deadline:
             msg = self.inport.poll()
             if msg is not None:
                 if msg.type == "sysex":
                     return bytes(msg.data)
                 continue        # ignore non-SysEx traffic (clock, etc.)
-            time.sleep(0.002)
+            # sleep(0) gives the driver's thread its turn and returns at
+            # once; see RECV_SPIN
+            time.sleep(0 if time.monotonic() - start < RECV_SPIN
+                       else RECV_POLL_SLEEP)
         return None
 
 
@@ -288,7 +330,28 @@ class FileSession:
         except TransferTimeout:
             self.log("no reply to %s - one recovery status poll" % what)
             self._send([0x60, SUB_STATUS, 0x00])
-            return self._recv60(what + " (recovery poll)")
+            reply = self._recv60(what + " (recovery poll)")
+            # If the first reply was only LATE, two replies are on their
+            # way and `reply` is the first of them: discard the other, or
+            # every later receive is one reply behind (see DRAIN_QUIET).
+            self._drain("after the recovery poll for %s" % what)
+            return reply
+
+    def _drain(self, why):
+        """Read and discard everything the pedal still sends, until the
+        port has been quiet for DRAIN_QUIET or DRAIN_LIMIT has passed.
+        Sends nothing. Returns how many replies were discarded; each one is
+        logged."""
+        discarded = 0
+        end = time.monotonic() + DRAIN_LIMIT
+        while time.monotonic() < end:
+            payload = self.t.recv(DRAIN_QUIET)
+            if payload is None:
+                break
+            discarded += 1
+            self.log("rx " + bytes(payload).hex())
+            self.log("   (late reply, discarded %s)" % why)
+        return discarded
 
     def _named(self, body, name):
         return list(body) + [ord(c) for c in name] + [0x00]
@@ -306,7 +369,7 @@ class FileSession:
         on it. zoomzt2's proven file_upload sends this same poll and DISCARDS
         the reply - whether the pedal always returns 0 after a write is
         unknown, so treating nonzero as fatal here would risk false aborts
-        (and, on the effect-list rewrite, a false DO-NOT-POWER-CYCLE alarm).
+        (and, on the effect-list rewrite, a false TRANSFER UNRESOLVED alarm).
         The readback-verify (download + byte-compare) is the real correctness
         gate; it catches a genuinely bad write reliably, whatever the status
         said."""
@@ -315,6 +378,11 @@ class FileSession:
         except TransferError as e:
             self.log("note: could not read status after %s (%s)"
                      % (context, e))
+            # the engine goes on from here without a recovery poll, so a
+            # status reply that is only late would be taken for the next
+            # acknowledgement (see DRAIN_QUIET)
+            self._drain("after the status poll that got no reply (%s)"
+                        % context)
             return
         if code != 0:
             self.log("note: pedal status 0x%x after %s (continuing; the "
@@ -439,6 +507,9 @@ class FileSession:
         self.recv_timeout = ABORT_TIMEOUT
         acked = True
         try:
+            # a reply to the message that failed may still be on its way:
+            # it must not be taken for the acknowledgement of the close
+            self._drain("before the abort's close sequence")
             for body, what in (
                     ([0x60, SUB_CLOSE, 0x40, 0x00, 0x00, 0x00, 0x00],
                      "abort close"),
@@ -448,6 +519,10 @@ class FileSession:
                     self._ack_or_poll(what)
                 except TransferError:
                     acked = False
+            # ...and one that came only now, between the two messages above,
+            # must not be taken for the first reply of the verification
+            # pass that follows a True
+            self._drain("after the abort's close sequence")
             self.log("abort: full close sequence SENT (%s)"
                      % ("acknowledged" if acked else "no/partial ack"))
             return acked
@@ -458,30 +533,38 @@ class FileSession:
 # ------------------------------------------------- the guarded operations
 
 def banner(log, reason, recovery_hint):
-    """The P4 rule as tool output: printed at the exact moment a transfer
-    failure leaves the pedal's state unverified. The prose version of this
-    rule was overridden once, and a pedal died; the tool now says it."""
+    """Printed at the exact moment a transfer failure leaves the pedal's
+    state unverified: what went wrong, what to try, and what is NOT known.
+    The order of operations is the point: try the rescue first, because a
+    power-cycle ends that attempt (SAFETY.md, 'An invalid ZD2 file can
+    brick your pedal too')."""
     lines = [
         "",
         "!" * 72,
-        "!!  TRANSFER FAILED - THE PEDAL'S STATE COULD NOT BE VERIFIED",
+        "!!  TRANSFER UNRESOLVED - THE PEDAL'S STATE COULD NOT BE VERIFIED",
         "!!",
-        "!!  *** DO NOT POWER-CYCLE THE PEDAL. DO NOT UNPLUG ITS POWER. ***",
+        "!!  *** RUN THE RESCUE NOW, BEFORE ANYTHING ELSE. ***",
         "!!",
         "!!  Why: %s" % reason,
         "!!",
         "!!  The pedal may be wedged inside an open file-transfer session",
-        "!!  with its internal storage mid-write. While it stays POWERED",
-        "!!  this is recoverable. A REBOOT in this state can make the pedal",
-        "!!  PERMANENTLY UNBOOTABLE - this exact sequence destroyed a pedal",
-        "!!  on 2026-07-17 (SAFETY.md: 'An interrupted file transfer can",
-        "!!  brick').",
+        "!!  with its internal storage mid-write. Two pedals that hung in",
+        "!!  a transfer never booted again after the power-cycle that",
+        "!!  followed (SAFETY.md).",
+        "!!",
+        "!!  What is NOT known: no recovery from this state has ever",
+        "!!  succeeded, and staying powered is not proven to save the",
+        "!!  pedal. What holds is the ORDER: a power-cycle ends the",
+        "!!  attempt, so make the attempt first.",
         "!!",
         "!!  Next steps, in order:",
-        "!!   1. LEAVE THE PEDAL POWERED and connected.",
+        "!!   1. Leave the pedal powered and connected long enough to try",
+        "!!      step 2.",
         "!!   2. %s" % recovery_hint,
-        "!!   3. Only reboot after the effect list has been read back and",
-        "!!      verified intact.",
+        "!!   3. Reboot only after the effect list has been read back and",
+        "!!      verified intact. If the rescue cannot verify it, there is",
+        "!!      no known next step: nothing says a power-cycle is safe,",
+        "!!      and nothing says waiting helps. Write down the state.",
         "!" * 72,
         "",
     ]
@@ -513,7 +596,7 @@ def replace_flst(sess, flst_old, flst_new, log=None):
     Raises PedalUnresolved (banner already printed) if the window cannot
     be exited with a verified effect list; the caller must NOT catch that
     into a generic cleanup - there is nothing safer to do than what this
-    function already tried, and the pedal must stay powered."""
+    function already tried, and the rescue comes before any power-cycle."""
     if bytes(flst_new) == bytes(flst_old):
         return 0
 
@@ -558,11 +641,13 @@ def replace_flst(sess, flst_old, flst_new, log=None):
     raise PedalUnresolved("effect-list rewrite unresolved: %s" % last_error)
 
 
-def _unwind(sess, failure, cleanup_names, flst_expect, log):
+def _unwind(sess, failure, cleanup_names, flst_expect, log,
+            aborted=TransferAborted):
     """After a failure OUTSIDE the effect-list window: close the session,
     remove any partial/now-orphaned files, and verify the effect list
-    matches the expected baseline. Raises TransferAborted (pedal verified
-    safe) or PedalUnresolved."""
+    matches the expected baseline. Raises `aborted` (TransferAborted, or
+    its RefusedBeforeWrite subclass for a pre-write refusal; pedal
+    verified safe) or PedalUnresolved."""
     sess.log("FAILURE: %s - starting clean abort" % failure)
     acked = sess.abort()
     if acked:
@@ -576,7 +661,7 @@ def _unwind(sess, failure, cleanup_names, flst_expect, log):
             back = sess.download(FLST_NAME)
             sess.close()
             if back == bytes(flst_expect):
-                raise TransferAborted(
+                raise aborted(
                     "%s - aborted cleanly; file session closed, partial "
                     "files removed, effect list verified intact. The "
                     "pedal is SAFE; fix the cause and retry." % failure)
@@ -599,7 +684,7 @@ def alloc_size(n):
 
 
 def check_upload_space(sess, files, margin=None):
-    """The pre-upload free-space gate: refuse (TransferError) unless at
+    """The pre-upload free-space gate: refuse (SpaceRefused) unless at
     least `margin` bytes (default UPLOAD_MARGIN) stay free after writing
     every file in `files` ([(name, bytes)]). Read-only (`60 29`); call it
     BEFORE the first write, so a refusal leaves nothing on the pedal.
@@ -610,7 +695,7 @@ def check_upload_space(sess, files, margin=None):
     if margin is None:
         margin = UPLOAD_MARGIN
     if margin < UPLOAD_MARGIN_FLOOR:
-        raise TransferError(
+        raise SpaceRefused(
             "free-space margin %d bytes is below the floor of %d bytes "
             "(%d KB): the margin covers the effect list an install rewrites "
             "(up to 12,324 bytes), so it is never set lower. Nothing was "
@@ -619,7 +704,7 @@ def check_upload_space(sess, files, margin=None):
     maximum, available = sess.disk_usage()
     need = sum(alloc_size(len(data)) for _, data in files)
     if available - need < margin:
-        raise TransferError(
+        raise SpaceRefused(
             "not enough free space: the pedal reports %d bytes free (of "
             "%d); these files need %d, which would leave %d - less than "
             "the %d-byte safety margin. Nothing was written. Uninstall "
@@ -656,7 +741,7 @@ def install_effect(sess, files, flst_old, flst_new, log=None, margin=None):
             present = sess.file_check(name)
             sess.close()
             if present:
-                raise TransferAborted(
+                raise RefusedBeforeWrite(
                     "'%s' is already on the pedal - uninstall first "
                     "(nothing was written)" % name)
         # free-space gate, before ANY write (UPLOAD_MARGIN, or the override)
@@ -667,7 +752,11 @@ def install_effect(sess, files, flst_old, flst_new, log=None, margin=None):
             sess.log("%s uploaded and verified (%d bytes)"
                      % (name, len(data)))
     except TransferError as e:
-        _unwind(sess, "installing: %s" % e, uploaded, flst_old, log)
+        # a free-space refusal comes before the first upload, so nothing
+        # was written: report it as a refusal, not a failure
+        refused = isinstance(e, SpaceRefused) and not uploaded
+        _unwind(sess, "installing: %s" % e, uploaded, flst_old, log,
+                RefusedBeforeWrite if refused else TransferAborted)
     try:
         retries = replace_flst(sess, flst_old, flst_new, log=log)
     except FlstBaselineChanged as e:
@@ -703,12 +792,12 @@ def writetest_effect(sess, name, data, flst_expect, log=None, margin=None):
     file would strand its entry.
 
     Returns {} on success. Raises TransferAborted (pedal verified safe)
-    or PedalUnresolved (banner printed; keep the pedal powered)."""
+    or PedalUnresolved (banner printed; run the rescue first)."""
     try:
         present = sess.file_check(name)
         sess.close()
         if present:
-            raise TransferAborted(
+            raise RefusedBeforeWrite(
                 "'%s' is already on the pedal - refusing the write test "
                 "(deleting it at the end could break what is there); "
                 "nothing was written" % name)
@@ -731,7 +820,10 @@ def writetest_effect(sess, name, data, flst_expect, log=None, margin=None):
                 "the effect list read back DIFFERENT after a test that "
                 "never writes it - stop all pedal work and investigate")
     except TransferError as e:
-        _unwind(sess, "write test: %s" % e, [name], flst_expect, log)
+        # the free-space gate runs before the upload: nothing was written
+        _unwind(sess, "write test: %s" % e, [name], flst_expect, log,
+                RefusedBeforeWrite if isinstance(e, SpaceRefused)
+                else TransferAborted)
     return {}
 
 

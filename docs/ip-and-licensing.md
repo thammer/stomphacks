@@ -53,15 +53,27 @@ derivative work of Zoom's code, however much it is dressed up.
 The ZD2 container is synthesized from scratch by the build (see
 tools/zd2_from_scratch.py), so a built effect contains nothing from any Zoom
 file at all: not in the code blob, not in the container, not in the icon.
+The one exception is the 3-byte category tag of an MS-60B+ build, described
+below.
 
 What makes that possible: the container header has three fields whose meaning
 is still undecoded (a sparse 73-byte flag block, a 3-byte category tag, and a
 16-byte trailer). Builds ship all three ZEROED, and that configuration is
 confirmed on hardware: an effect with all three fields zeroed loads, runs,
-takes knob edits, bypasses and survives chain edits on an MS-70CDR+. Proven
-for a simple SFX-class effect; other effect classes and pedal models are
-extrapolation until tested. One cosmetic caveat is in the README's Needs
+takes knob edits, bypasses and survives chain edits on an MS-70CDR+. Gain
+builds with all three fields zeroed have also loaded and run on the MS-50G+,
+the MS-60B+ and the MS-80IR+. Proven for a simple effect like the gain; other
+effect classes are extrapolation until tested. One cosmetic caveat is in the README's Needs
 investigating: Guitar Lab may not list such an effect in its browser.
+
+The exception: a build for the MS-60B+ fills the 3-byte category tag at offset
+122 with the value the stock files carry for the effect's kind. The stock files
+use nine such values, one per kind of effect (DYNAMICS, FILTER, DRIVE and so
+on), the same on every MS Plus model, and they may be RGB colours (not
+confirmed). A
+colour value that marks a kind of effect is a fact about the format, not Zoom's
+code, so carrying it is fine. The 73-byte block and the 16-byte trailer stay
+zero on every model, and every other model's build keeps the tag zero too.
 
 ## Out of scope here: modifying stock effects
 

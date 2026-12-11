@@ -119,12 +119,28 @@ def main():
     #   The old, WRONG autosave bytes got NO reply and did NOT work, so a valid
     #   ACK also proves the pedal understood the command at all.
     send_expect(pedal, EDITOR_ON, "editor-mode on")
+    # Drain whatever is queued BEFORE the send, then LOOP over the replies
+    # and SKIP what is not the autosave ACK, as pedal_common.py's
+    # assert_autosave_off does. Two kinds of message can arrive unasked on
+    # an MS Plus pedal: a `64 12` current-patch dump, and the AUTO SAVE menu
+    # announcement `64 20 00 64 0F <v>`. Judging only the first reply would
+    # turn a healthy open into "AUTOSAVE NOT CONFIRMED". The fail-closed
+    # outcomes are unchanged: a non-zero ACK exits, and no ACK within the
+    # time limit leaves autosave UNCONFIRMED and says so.
+    while pedal.inport.poll() is not None:
+        pass
     pedal.outport.send(mido.Message("sysex", data=AUTOSAVE_OFF))
-    time.sleep(0.5)
-    ack = recv(pedal.inport, timeout=2.0)
 
     autosave_confirmed = False
-    if ack is not None:
+    skipped = []
+    deadline = time.time() + 2.0
+    while time.time() < deadline and not autosave_confirmed:
+        ack = pedal.inport.poll()
+        if ack is None:
+            time.sleep(0.01)
+            continue
+        if ack.type != "sysex":
+            continue                       # clock, active sensing, notes
         b = bytes(ack.data)
         # 52 00 6E | 64 20 01 | <slot> <param> <LSB> <MSB> ...
         if (len(b) >= 10 and b[3:6] == b"\x64\x20\x01"
@@ -142,8 +158,10 @@ def main():
                          "is the invariant that makes a crashed experiment "
                          "non-fatal (SAFETY.md).")
         else:
-            print(f"Autosave OFF sent, but the reply was not the expected "
-                  f"64 20 01 / 64 0F ack: {b.hex()}")
+            skipped.append(b.hex())
+    if skipped:
+        print(f"  (skipped {len(skipped)} unrelated reply/replies while waiting "
+              f"for the autosave ACK: {', '.join(skipped)})")
     if not autosave_confirmed:
         print("!! AUTOSAVE NOT CONFIRMED - no valid ACK. Do NOT proceed to any "
               "install/audition until you have VERIFIED AUTOSAVE IS OFF on the "

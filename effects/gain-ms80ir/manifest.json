@@ -1,0 +1,24 @@
+{
+  "name": "DIY Gain",
+  "filename": "XXGAIN80",
+  "id": "06001000",
+  "author": "waveformer",
+  "model": "ms-80ir+",
+  "version": "1.00",
+  "display": "DIY GAIN",
+  "badge": "SH",
+  "description": "The DIY Gain example built for the MS-80IR+: the same kernel as effects/gain, filed under TOOL (group 6), where that pedal keeps its utility effects.",
+  "dspload": 8,
+  "kernel": "../gain/gain.c",
+  "state_bytes": 16,
+  "scaffold": "cleanroom",
+  "params": [
+    {
+      "name": "Level",
+      "max": 100,
+      "default": 80,
+      "curve": "stock_vol",
+      "explanation": "Output level. 80 is unity gain, 100 is +3.5 dB."
+    }
+  ]
+}

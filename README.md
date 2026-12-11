@@ -4,10 +4,12 @@ Stomphacks is a set of tools and documentation for building your own effects for
 the Zoom MS Plus series pedals. You write the effect in C, the pipeline here
 compiles it and packs it into a ZD2 effect file (the container format the MS Plus
 pedals load), and you install it on your pedal over USB-MIDI. It was worked out
-on, and hardware-tested on, an MS-70CDR+.
+and first hardware-tested on an MS-70CDR+; the tools and the gain examples have
+also run on an MS-50G+, an MS-60B+ and an MS-80IR+. Impulse responses are
+not handled yet, on any pedal.
 
-WARNING: a broken effect saved into a patch can brick your pedal, permanently,
-with no known recovery. Read [SAFETY.md](SAFETY.md) before you touch a pedal, and
+WARNING: a broken effect saved into a patch can brick your pedal, and no way to
+repair it has been tested here. Read [SAFETY.md](SAFETY.md) before you touch a pedal, and
 follow it exactly. The rules in there came out of real crashes on real hardware.
 None of them are theoretical.
 
@@ -18,8 +20,9 @@ tooling to install it without bricking anything. The second added three routing
 effects and the documentation for how they work. The third was about ids and
 names, so that effects from different people can live on the same pedal, and it
 fixed a bug that reset the first knob of an effect after the tuner was used.
-This release is a single fix to the build tool, for a build that failed when
-the project sits deep in a folder tree.
+The fourth fixed a build that failed when the project sits deep in a folder
+tree. This release adds the MS-80IR+ and the MS-60B+ as build targets, and
+more checks in the installer before it writes anything to a pedal.
 
 The effect is `effects/gain/`: a level trim with a single knob (80 on the knob is
 unity gain, 100 is +3.5 dB, on the same curve as a stock Zoom VOL knob). It is
@@ -31,7 +34,9 @@ have your own effect.
 It is built clean-room, and the build is self-contained: the pipeline
 generates the whole DSP blob from its own assembly and synthesizes the ZD2
 container and the icon from scratch, so nothing from a stock Zoom file enters
-the build and the result is yours to share. See
+the build and the result is yours to share. (One exception: a build for the
+MS-60B+ carries the three-byte category value the stock files use for the
+effect's kind.) See
 [docs/ip-and-licensing.md](docs/ip-and-licensing.md).
 
 The routing family is `effects/wfsplit/`, `effects/wfswap/` and
@@ -50,16 +55,75 @@ live in [docs/zd2-format.md](docs/zd2-format.md).
 
 New in this release:
 
-* A fix for a build that stopped with `KeyError: '.text'` (issue #3). TI's
-  `dis6x` prints nothing, and still exits with 0, when the path to the file it
-  reads is longer than 256 characters, and the build tool read that empty
-  output as a missing section. It now runs `dis6x` from the build folder with
-  the bare file name, so the length of the project path no longer matters. If
-  `dis6x` ever lists no section at all, the build stops with a message that
-  names the file. Nothing else changed: the example effects build to the same
-  bytes as before, and the pedal tools are the same.
+* **Four build targets.** A `model` line in the manifest picks `ms-70cdr+`
+  (the default, which also serves the MS-50G+), `ms-50g+`, `ms-80ir+` or
+  `ms-60b+`. It sets the target word and the group number and name in the
+  file's header, and the build refuses a group the model does not have. An
+  MS-60B+ build also carries, at header offset 122, the category value Zoom's
+  own MS-60B+ files use for the effect's kind. The gain examples for the two
+  new models are `effects/gain-ms80ir/` (`XXGAIN80`, group `TOOL`) and
+  `effects/gain-ms60b/` (`XXGAIN60`, group `SFX`). See "Building for a pedal
+  model" in [docs/building-effects.md](docs/building-effects.md).
+* **One build file for several models.** A `models` line lists the pedals,
+  and the build writes one file per model, giving each model's file that
+  model's group number as the id's top byte. `effects/gain-models/` builds
+  the three gain examples this way, byte-identical to the files their own
+  manifests build. See "One build file for several models" in
+  [docs/building-effects.md](docs/building-effects.md).
+* **Your own icon.** `"icon_frames"` takes two images (PNG or PBM), the 72x97
+  browser tile and the 102x128 edit picture, and `"icon_invert": true` marks
+  a dark design. The example `effects/gain-icon/` (`XXGAINIC`) builds; it has
+  not been installed on a pedal. See "A custom icon" in
+  [docs/building-effects.md](docs/building-effects.md).
+* **More checks before the installer writes anything.** It refuses when:
+  * more than one MS Plus pedal is connected, the model is unknown, or it is
+    not the model `--expect-model` names;
+  * the file's target word or group does not fit the connected model (an
+    MS-70CDR+ build in group 7, SFX, is refused on the MS-60B+, where group 7
+    is PITCH SHIFT);
+  * the effect is over the load limit: an effect whose loaded image is 80,512
+    bytes runs on an MS-70CDR+, one of 81,448 bytes froze it when a patch with
+    it loaded. The build refuses this too (`tools/load_limit.py`);
+  * on an uninstall, the current patch uses the effect. It also lists the
+    saved patches that use it. Select a patch without it first.
+* **Ids checked by class.** The build accepts a playground id (low16
+  `0x1000`-`0x13ff`) or an id in an author range (`0x2000` and up), and
+  refuses the reserved range `0x1400`-`0x1fff` and everything below the
+  playground apart from the old page `07000f07`-`07000fff`. A manifest without an `author` line is a playground build: a
+  playground id and an `XX` filename.
+* **Clearer refusals.** A refusal before anything is written exits with 2. An
+  unresolved transfer tells you to run `rescue` before anything else, a
+  power-cycle included. A late autosave-OFF confirmation is reported, and it
+  never lets a write through.
+* **Backups with a missing icon.** When a registered effect has no icon file
+  on the pedal (the tool asks the pedal for it by name), the backup tool
+  names it in a warning and in `icons-absent.txt` and completes the backup.
+  A missing effect file still stops it.
+* **Browser columns.** On an MS-70CDR+ the column an effect shows in follows
+  the header byte at `0x5F`, not the id's top byte. See "How ids are
+  structured" in [docs/effect-ids.md](docs/effect-ids.md).
+* **Setup.** A second fix for the zoom-zt2 clone ships as a patch file, and
+  `tools-pedal/zoomzt2_check.py` checks offline that the clone has both. The
+  build finds the TI compiler in its standard install folder on macOS, Linux
+  and Windows, and stops early with a clear message when the virtual
+  environment or the zoom-zt2 clone is missing. The scaffold generator is
+  now `tools/zd2_scaffold.py` (it was `zd2_cleanroom`), with the same output.
+  See "Getting started".
+* **Safer advice in [SAFETY.md](SAFETY.md)** when the installer refuses
+  because the effect list on the pedal does not validate: do not drive
+  zoom-zt2 by hand (it reads such a list short and would write the short list
+  back), and leave the list as it is until you know the cause. One known
+  cause: a pedal where another installer has listed an effect under an id
+  whose top byte is not the entry's group section. On such a pedal the
+  installer here refuses both install and uninstall, and the backup tool
+  stops with `BACKUP INCOMPLETE` before it fetches the effect files. Nothing
+  is written to the pedal in either case.
 
-New in the previous release:
+Not handled yet, on any pedal: impulse responses. The build tools make no
+`.ZIR` file and the installer does not install one, so an effect that needs
+an impulse response cannot be built or installed with these tools.
+
+New in the third release:
 
 * Ids and names. [docs/effect-ids.md](docs/effect-ids.md) now says which ids
   to use on your own pedal and how to get a range of your own for effects you
@@ -94,16 +158,25 @@ effects at https://sym.bios.is.
 
 You need:
 
-* A Zoom MS Plus pedal. Everything here is tested on an MS-70CDR+.
+* A Zoom MS Plus pedal. The tools were worked out on an MS-70CDR+ and have also
+  run on an MS-50G+ (firmware 1.40), an MS-80IR+ (firmware 1.10) and an
+  MS-60B+ (firmware 1.20). Which pedals an effect has run on is said where
+  that effect is described above: the MS-80IR+ gain example has run on the
+  MS-80IR+ only, and the MS-60B+ gain example on the MS-60B+ only.
 * TI C6000 Code Generation Tools 8.5.0 (the `cl6x` compiler), free from Texas
-  Instruments. The build looks for it at
-  `/Applications/ti/ti-cgt-c6000_8.5.0.LTS` by default; the `ZOOM_TI_CGT`
-  environment variable points it anywhere else. For example:
+  Instruments. The build finds it in the standard install folder of your
+  system, `/Applications/ti` on a Mac, `/opt/ti` or `~/ti` on Linux,
+  `C:\programs` or `C:\ti` on Windows, and takes the newest version there.
+  The `ZOOM_TI_CGT` environment variable points it anywhere else. For
+  example:
 
   ```
-  export ZOOM_TI_CGT=/Applications/ti/ti-cgt-c6000_8.5.0.LTS    # Mac
-  $env:ZOOM_TI_CGT = "C:\ti\ti-cgt-c6000_8.5.0.LTS"             # Windows PowerShell
+  export ZOOM_TI_CGT=/Users/me/tools/ti-cgt-c6000_8.5.0.LTS    # Mac, Linux
+  $env:ZOOM_TI_CGT = "D:\tools\ti-cgt-c6000_8.5.0.LTS"         # Windows PowerShell
   ```
+
+  `.venv/bin/python3 tools/ti_cgt_root.py --show` prints the folder the
+  build will use.
 
   The whole path (build, install, readback compare, an audio audition,
   clean uninstall) has been run through and passed on real hardware on
@@ -121,16 +194,25 @@ You need:
   and write the ZD2 file format, the pedal scripts use it for the MIDI
   transfers, and both import it from there.
 
-  The clone needs one fix that is not merged upstream yet,
-  [pull request 112](https://github.com/mungewell/zoom-zt2/pull/112). Without
+  The clone needs two fixes that are not merged upstream yet. The first is
+  [pull request 112](https://github.com/mungewell/zoom-zt2/pull/112): without
   it, listing the files on the pedal can stop early, without an error, at a
   file with a 12-character name (the pedal's own effect list, `FLST_SEQ.ZT2`,
-  is one), so a backup can end up incomplete. Apply it in the clone:
+  is one), so a backup can end up incomplete. The second ships here as a
+  patch file: without it, a message from the pedal that is not SysEx, which
+  the pedal sometimes sends in the middle of a file check, crashes the check,
+  and a backup dies with the pedal's file session still open. Apply both in
+  the clone, then check:
 
   ```
   git -C zoom-zt2 fetch origin pull/112/head
   git -C zoom-zt2 cherry-pick -n FETCH_HEAD
+  git -C zoom-zt2 apply --ignore-whitespace ../tools-pedal/patches/zoom-zt2-receive-sysex.patch
+  .venv/bin/python3 tools-pedal/zoomzt2_check.py
   ```
+
+  The last command needs no pedal and must end with `zoomzt2_check: PASS`.
+  Run it again after any `git pull` in the clone.
 
 ## Build the gain effect
 
@@ -147,66 +229,46 @@ is the gate between a green build and hardware.
 
 ## Install it, the safe way
 
-Read [SAFETY.md](SAFETY.md) first. What follows is the short version of the
-procedure in it; run the commands one at a time and check each result before the
-next.
+Read [SAFETY.md](SAFETY.md) before you run any of this. It has the full
+procedure, the reason for each step, and what to do if the pedal misbehaves.
+The commands, in order, one at a time, checking each result before the next:
 
-1. Open the session. This connects, records the firmware version, turns autosave
-   OFF and refuses to continue unless the pedal confirms it is off, and checks
-   that the current patch uses only stock effects:
+1. Open the session. It turns autosave OFF and stops unless the pedal confirms
+   it:
 
    ```
    .venv/bin/python3 tools-pedal/safe_connect.py session/
    ```
 
-   It should print `Autosave OFF - CONFIRMED by the pedal's own ACK`. If it
-   cannot confirm autosave is off, it says so and stops. Fix that on the
-   pedal's menu before you go on. Autosave OFF is the one thing the whole
-   anti-bricking model rests on.
-
-2. Back up the pedal before your first write to it (once per pedal is enough):
+2. Back up the pedal before your first write to it:
 
    ```
    .venv/bin/python3 tools-pedal/backup_pedal.py backup/
    ```
 
-3. Install the effect. `pedal_diy.py` only ever installs or uninstalls your own
-   DIY effects. It reads the effect id, name and filename out of the ZD2 and
-   refuses unless the id sits in the DIY id range
-   ([docs/effect-ids.md](docs/effect-ids.md)) and nothing about the file, the
-   icon name included, matches a stock effect. The stock check runs against a
-   built-in catalog of every effect across the five MS Plus pedals, so the tool
-   cannot mistake a stock effect for yours. It uploads the icon alongside the
-   effect, and it confirms autosave is off (the pedal's own ACK) before it
-   touches anything. Add `--dry-run` first to see exactly what it would do, and
-   why, without touching the pedal:
+3. Install the effect and its icon. Add `--dry-run` first to see what it would
+   do without touching the pedal:
 
    ```
    .venv/bin/python3 tools-pedal/pedal_diy.py install effects/gain/build/XXGAIN.ZD2
    ```
 
-4. Read it back and compare it byte for byte against the exact file you uploaded
-   (a fresh rebuild will differ - SAFETY.md explains why):
+4. Read it back and compare it with the exact file you uploaded:
 
    ```
    .venv/bin/python3 tools-pedal/readback.py XXGAIN.ZD2 session/XXGAIN-back.ZD2
    cmp effects/gain/build/XXGAIN.ZD2 session/XXGAIN-back.ZD2
    ```
 
-5. Load DIY Gain into a SCRATCH patch (the current temporary patch, not saved to a patch memory), play through it, and NEVER save. If anything
-   sounds wrong, power-cycle: the pedal comes back on the last saved patch,
-   which never had your effect in it.
+5. Try it in the current patch and never save a patch with a build you are
+   still testing.
 
-6. Uninstall your effect at the end of the session. An installed effect runs its
-   code whenever you scroll past it in the browser, so leave only effects you
-   trust on the pedal:
+6. Uninstall it at the end of the session, with the path of your local build
+   file:
 
    ```
    .venv/bin/python3 tools-pedal/pedal_diy.py uninstall effects/gain/build/XXGAIN.ZD2
    ```
-
-SAFETY.md has the full procedure, the reasoning behind each step, and what to do
-if the pedal misbehaves. Read it before you run any of this.
 
 ## Docs
 
@@ -230,15 +292,28 @@ policy is in [docs/ip-and-licensing.md](docs/ip-and-licensing.md).
 
 ## Needs investigating
 
-* Three container header fields are still undecoded. Builds ship them zeroed,
-  which is hardware-proven to load and run (on an MS-70CDR+, for a simple
-  SFX-class effect like the gain), but what the fields MEAN when stock
-  effects set them is unknown, and other effect classes and pedal models are
-  extrapolation until tested.
+* Three container fields are still undecoded: a 73-byte flag block at
+  offset 16, a 3-byte category tag at offset 122, and the 16-byte trailer at
+  the end of the file. Builds ship all three zeroed, except that an MS-60B+
+  build sets the category tag. That is hardware-proven to load and run for a
+  simple effect like the gain, on all four MS Plus models. The category tag
+  had a closer test: on the MS-50G+, MS-60B+, MS-70CDR+ and MS-80IR+, a gain
+  build with the tag zeroed and the same build with the stock value for its
+  group (`ffe500` for SFX, `6b1687` for TOOL on the MS-80IR+) behaved the
+  same: the same install, browser group, screen text and Level figures. The
+  icon was not compared on the MS-70CDR+ and the MS-80IR+. What the fields
+  MEAN when stock effects set them is still unknown, and other effect classes
+  are extrapolation until tested. The current
+  theory for the category tag is that it is an RGB colour for the effect's
+  category: the stock values, read that way, run around a colour wheel in
+  group order (DYNAMICS `3d258e` indigo, DRIVE `ae0158` magenta, MODULATION
+  `ff8c00` orange, REVERB `1b9850` green). Not confirmed.
 * Guitar Lab may not list a zeroed-field effect in its browser, and shows a
   blank icon in its edit window (the params are still editable there). The
   pedal itself is unaffected. Whether that is caused by the zeroed fields or
   is true of any DIY effect is untested.
+* Impulse responses (`.ZIR` files), on any pedal. How to build one and
+  install it with an effect has not been worked out here.
 * Effect IDs. The scheme is a proposal, not a settled standard. Two authors
   who pick ids by hand, without a range from
   [ids/effect-authors.json](ids/effect-authors.json), can still collide.

@@ -1,0 +1,46 @@
+diff --git a/zoomzt2.py b/zoomzt2.py
+index 2ada414..189c3a1 100644
+--- a/zoomzt2.py
++++ b/zoomzt2.py
+@@ -383,6 +383,18 @@ class zoomzt2(object):
+ 
+         return ZT2.build(config)
+ 
++    def receive_sysex(self, limit = 16):
++        # receive until a SysEx message arrives: the pedal occasionally
++        # pushes an unsolicited non-SysEx message, and callers expecting
++        # a SysEx reply crash on .data (AttributeError). Skip non-SysEx
++        # messages (bounded); fail LOUD rather than guess if no SysEx
++        # arrives, because callers gate install/uninstall decisions on replies.
++        for x in range(limit):
++            msg = self.inport.receive()
++            if msg.type == "sysex":
++                return(msg)
++        raise IOError("no SysEx reply within %d MIDI messages" % limit)
++
+     def filename(self, packet, name):
+         # send filename (with different packet headers)
+         head, tail = os.path.split(name)
+@@ -391,7 +403,7 @@ class zoomzt2(object):
+         packet.append(0x00)
+ 
+         msg = mido.Message("sysex", data = packet)
+-        self.outport.send(msg); sleep(0); msg = self.inport.receive()
++        self.outport.send(msg); sleep(0); msg = self.receive_sysex()
+         return(msg)
+ 
+     def file_check(self, name):
+@@ -401,10 +413,10 @@ class zoomzt2(object):
+         self.filename(packet, tail)
+ 
+         msg = mido.Message("sysex", data = [0x52, 0x00, 0x6e, 0x60, 0x05, 0x00])
+-        self.outport.send(msg); sleep(0); resp = self.inport.receive()
+-        
++        self.outport.send(msg); sleep(0); resp = self.receive_sysex()
++
+         msg = mido.Message("sysex", data = [0x52, 0x00, 0x6e, 0x60, 0x27])
+-        self.outport.send(msg); sleep(0); msg = self.inport.receive()
++        self.outport.send(msg); sleep(0); msg = self.receive_sysex()
+ 
+         if bytes(resp.data[-5:]) == b'\x00\x00\x00\x00\x00':
+             return(True)

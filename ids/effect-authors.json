@@ -7,7 +7,7 @@
     "playground": {
       "region": "0x1000-0x13ff",
       "legacy_diy_page": "0x0f00-0x0fff",
-      "note": "Own-pedal only, reusable, never distributed; the scratch range is 0x1000-0x13ff. The older 0x0f00-0x0fff page also works but Zoom occupies both ends of it."
+      "note": "Own-pedal only, reusable, never distributed; the scratch range is 0x1000-0x13ff. The older 0x0f00-0x0fff page is still accepted (the build tool takes 0x0f07-0x0fff), but Zoom occupies both ends of it."
     },
     "reserved": {
       "region": "0x1400-0x1fff",
@@ -30,7 +30,7 @@
       "prefix": "WF",
       "status": "assigned",
       "url": "https://github.com/thammer/stomphacks",
-      "note": "For effects I distribute. The effects in this repo are examples and stay in the playground (0x...1000..0x...1030), not in this range."
+      "note": "For effects I distribute. The effects in this repo are examples and stay in the playground (0x...1000..0x...1050), not in this range."
     },
     {
       "nickname": "Leemuzhko",
@@ -39,6 +39,14 @@
       "prefix": "LM",
       "status": "assigned",
       "url": "https://github.com/Leemuzhko"
+    },
+    {
+      "nickname": "matheusbrasil",
+      "name": "Matheus Brasil",
+      "low16": "0xa000-0xa03f",
+      "prefix": "MB",
+      "status": "assigned",
+      "url": "https://github.com/matheusbrasil/fet1176"
     }
   ]
 }
