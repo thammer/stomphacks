@@ -93,7 +93,7 @@ MODEL_TARGETS = {
 # The three bytes at offset 122, per model and group: the value the stock
 # files of that model carry for the group. The stock files use nine values,
 # one per kind of effect, the same on every model; a user reads them as a
-# colour (stomphacks issue #3). A model with no row here, and a group its
+# colour (Stomphacks issue #3). A model with no row here, and a group its
 # row does not list, gets 00 00 00, which every effect of this builder
 # tested on the MS-50G+, MS-70CDR+ and MS-80IR+ carries. The MS-60B+ row
 # lists the groups whose stock files carry ONE value (SFX: five files, a
@@ -292,7 +292,8 @@ def build_zd2(*, blob: bytes, name: str, groupname: str, group: int, eid: int,
 
 
 def verify_envelope(raw: bytes, model: Optional[str] = None,
-                    target: Optional[int] = None) -> list:
+                    target: Optional[int] = None,
+                    group: Optional[int] = None) -> list:
     """Assert the stock-corpus envelope invariants on a built container;
     raises ValueError on violation, and returns the warnings to print.
 
@@ -302,6 +303,10 @@ def verify_envelope(raw: bytes, model: Optional[str] = None,
     byte, and the bytes @122 category_tag() gives it. A file built for the
     MS-80IR+ that says 0x0090, or "MODULATION" for its group 6, says it is
     for another pedal, and fails the build.
+
+    `group` is the header group byte the build asked for (a manifest with
+    "one_id", or its own "group"); the file must carry exactly it. Without
+    it the file's group byte must equal its id's top byte.
 
     The target must have bit 0x0080 or bit 0x0200 set, as the installer
     requires; for a model with no MODEL_OWN_BIT row that is a warning
@@ -353,10 +358,14 @@ def verify_envelope(raw: bytes, model: Optional[str] = None,
         if raw[93:95] != b"\x00\x00" or raw[125:128] != b"\x00\x00\x00":
             errs.append("constant-zero header bytes (@93..94 / @125..127) "
                         "are not zero")
-        if raw[95] != raw[99]:
-            errs.append("group byte @95 (the browser group) does not match "
-                        "the id's top byte @99 (Zoom's convention, which "
-                        "these tools keep)")
+        if group is None:
+            if raw[95] != raw[99]:
+                errs.append("group byte @95 (the browser group) does not "
+                            "match the id's top byte @99, and the build "
+                            "named no group")
+        elif raw[95] != group:
+            errs.append("group byte @95 is %d, the build asked for %d"
+                        % (raw[95], group))
         nm = raw[100:111]
         if nm[0] == 0 or not all(0x20 <= b < 0x7F
                                  for b in nm.split(b"\x00", 1)[0]):
@@ -417,7 +426,8 @@ def verify_zic(raw: bytes) -> None:
 
 def build_template(*, name: str, eid: int, version: str = "1.00",
                    model: str = DEFAULT_MODEL,
-                   target: Optional[int] = None) -> bytes:
+                   target: Optional[int] = None,
+                   group: Optional[int] = None) -> bytes:
     """The container template zd2_make_effect.py packs a build into.
 
     Every section the finalize step later rewrites (identity, PRME/PRMJ,
@@ -429,13 +439,21 @@ def build_template(*, name: str, eid: int, version: str = "1.00",
     finalize step keeps all three. An unknown model, a group the model
     lacks, or a model with no target row raises ValueError. `target` is the
     manifest's own choice (model_target).
+
+    `group` is the header group byte, for an effect that keeps one id on
+    every model while its group follows the model. Without it the group is
+    the id's top byte, so a caller that names none gets the same bytes as
+    before.
     """
-    group = (eid >> 24) & 0xFF
+    asked = group is not None
+    if not asked:
+        group = (eid >> 24) & 0xFF
     try:
         groupname = group_name(group, model)
         target = model_target(model, target)
     except ValueError as e:
-        raise ValueError(f"id 0x{eid:08x}: {e}") from None
+        raise ValueError((f"group {group}" if asked else f"id 0x{eid:08x}")
+                         + f": {e}") from None
     placeholder = b'{  \r\n\t"Parameters":[  \r\n\r\n\t]\r\n}'
     return build_zd2(
         blob=b"\x7fELF" + bytes(60),          # stand-in; the pack replaces it

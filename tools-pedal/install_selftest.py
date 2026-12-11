@@ -728,14 +728,23 @@ def s24_envelope_gate_refuses_bad_container():
     errs = pedal_diy.check_envelope(badtile)
     check("a truncated container is flagged", errs != [], repr(errs))
 
-    # extended invariants: a group byte contradicting the id is flagged
-    # (@95 is inside the CRC span, so recompute the checksum to isolate it)
+    # extended invariants: the group byte need not equal the id's top byte,
+    # but it must be a group of some model (@95 is inside the CRC span, so
+    # recompute the checksum to isolate it)
+    othergrp = bytearray(good)
+    othergrp[95] ^= 0x01
+    othergrp[8:12] = (zlib.crc32(bytes(othergrp)[12:-16])
+                      ^ 0xFFFFFFFF).to_bytes(4, "little")
+    errs = pedal_diy.check_envelope(bytes(othergrp))
+    check("a group byte that differs from the id's top byte passes the "
+          "envelope (group %d, id top byte %d)" % (othergrp[95], good[99]),
+          errs == [], repr(errs))
     badgrp = bytearray(good)
-    badgrp[95] ^= 0x01
+    badgrp[95] = 0xF0
     badgrp[8:12] = (zlib.crc32(bytes(badgrp)[12:-16])
                     ^ 0xFFFFFFFF).to_bytes(4, "little")
     errs = pedal_diy.check_envelope(bytes(badgrp))
-    check("group byte / id mismatch is flagged (and only that)",
+    check("a group byte no model has is flagged (and only that)",
           len(errs) == 1 and "group byte" in errs[0], repr(errs))
 
     # the companion icon: the real build's ZIC passes, a truncated one is
@@ -1133,20 +1142,93 @@ def s37_expect_model_and_free_space_line():
         skip("no XXGAIN build artifacts - the --expect-model pass-through "
              "check needs the gain build")
 
-    # _autosave_off hands expect_model to the guard
+    # --port: refused before any pedal contact without --expect-model, with
+    # no value, or given twice; with --expect-model it reaches the transfer
+    P = "ZOOM MS Plus Series A"
+    for argv, label in (
+            (["install", zd2_path, "--port", P], "without --expect-model"),
+            (["install", zd2_path, "--port"], "without a value"),
+            (["install", zd2_path, "--port", "--expect-model", "MS-70CDR+"],
+             "with a flag for its value"),
+            (["install", zd2_path, "--port", P, "--port", P,
+              "--expect-model", "MS-70CDR+"], "given twice")):
+        how, val, calls, out = _main(argv)
+        check("--port %s is refused with exit 2, no pedal contact" % label,
+              how == "exit" and val == pedal_diy.EXIT_REFUSED and not calls,
+              "%s %r %r %s" % (how, val, calls, out[-200:]))
+    if os.path.exists(zd2_path) and os.path.exists(
+            os.path.splitext(zd2_path)[0] + ".ZIC"):
+        how, val, calls, out = _main(["uninstall", zd2_path, "--port", P,
+                                      "--expect-model", "MS-70CDR+"])
+        got = [c for c in calls if c[0] == "_run_transfer"]
+        check("--port with --expect-model reaches _run_transfer carrying "
+              "both", how == "pedal" and len(got) == 1
+              and got[0][2].get("port") == P
+              and got[0][2].get("expect_model") == "MS-70CDR+",
+              "%s %r" % (how, calls))
+    else:
+        skip("no XXGAIN build artifacts - the --port pass-through check "
+             "needs the gain build")
+    check("the module line a driving script reads is present",
+          pedal_diy.PIN_OPTIONS == ("--port", "--expect-model"))
+
+    # the real _connect, on a faked port list: two MS Plus ports without
+    # --port, and a --port naming an absent port, refuse with exit 2 and
+    # open nothing
+    real = (pedal_common.mido.get_input_names,
+            pedal_common.mido.get_output_names,
+            pedal_common.mido.open_input, pedal_common.mido.open_output)
+    opened = []
+
+    def _no_open(name):
+        opened.append(name)
+        raise _PedalReached("a port was opened")
+    try:
+        pedal_common.mido.get_input_names = lambda: [P, P[:-1] + "B"]
+        pedal_common.mido.get_output_names = lambda: [P, P[:-1] + "B"]
+        pedal_common.mido.open_input = pedal_common.mido.open_output = _no_open
+        for args, label in (((None, None), "two pedals, no --port"),
+                            (("ZOOM MS Plus Series C", "MS-70CDR+"),
+                             "--port naming an absent port")):
+            rc = None
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    pedal_diy._connect(*args)
+            except SystemExit as e:
+                rc = e.code
+            except _PedalReached:
+                rc = "opened"
+            check("_connect, %s: refused with exit 2, nothing opened" % label,
+                  rc == pedal_diy.EXIT_REFUSED and not opened,
+                  "rc=%r opened=%r" % (rc, opened))
+    finally:
+        (pedal_common.mido.get_input_names,
+         pedal_common.mido.get_output_names,
+         pedal_common.mido.open_input, pedal_common.mido.open_output) = real
+    with contextlib.redirect_stdout(io.StringIO()):
+        good = pedal_common.pin_selftest()
+    check("the --port pin's own cases (pedal_common.pin_selftest)", good)
+
+    # _autosave_off hands expect_model and the --port pin to the guard
     seen = []
     saved = (pedal_common.assert_autosave_off, pedal_common.editor_off)
     pedal_common.assert_autosave_off = (
-        lambda pedal, expect_model=None, **k: seen.append(expect_model))
+        lambda pedal, expect_model=None, port=None, **k:
+        seen.append((expect_model, port)))
     pedal_common.editor_off = lambda pedal: None
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             pedal_diy._autosave_off(object(), "MS-80IR+")
             pedal_diy._autosave_off(object())
+            pedal_diy._autosave_off(object(), "MS-70CDR+",
+                                    port="ZOOM MS Plus Series A")
     finally:
         pedal_common.assert_autosave_off, pedal_common.editor_off = saved
-    check("_autosave_off passes the model to the which-pedal guard",
-          seen == ["MS-80IR+", None], repr(seen))
+    check("_autosave_off passes the model and the --port pin to the "
+          "which-pedal guard",
+          seen == [("MS-80IR+", None), (None, None),
+                   ("MS-70CDR+", "ZOOM MS Plus Series A")], repr(seen))
 
     # the engine's log: only the free-space verdict reaches the user
     out = io.StringIO()
@@ -1504,7 +1586,7 @@ def s41_uninstall_patch_scan():
         pedal_common.editor_off = lambda pedal: left_editor.append(1)
         mock = mock_pedal.MockPedal(files={fs.FLST_NAME: FLST_OLD},
                                     patches=patches, current_patch=uses)
-        pedal_diy._connect = lambda: _FakePedal(mock)
+        pedal_diy._connect = lambda *a, **k: _FakePedal(mock)
         out = io.StringIO()
         code = None
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
@@ -1564,6 +1646,169 @@ def _regroup(data, group, groupname):
     b[111:122] = nm + bytes(11 - len(nm))
     b[8:12] = (zlib.crc32(bytes(b)[12:-16]) ^ 0xFFFFFFFF).to_bytes(4, "little")
     return bytes(b)
+
+
+def s43_group_differs_from_id():
+    print("S43: a file whose group byte differs from its id's top byte: "
+          "with the zoom-zt2 group patch it installs into the GROUP byte's "
+          "section and uninstalls back to the same list; without the patch "
+          "it is refused before anything is written")
+    import pedal_diy
+    zd2_path = os.path.join(_ROOT, "effects", "gain", "build", "XXGAIN.ZD2")
+    zic_path = os.path.splitext(zd2_path)[0] + ".ZIC"
+    if not (os.path.exists(zd2_path) and os.path.exists(zic_path)):
+        skip("no XXGAIN build artifacts - build the gain effect first to run "
+             "this scenario")
+        return
+    with open(zd2_path, "rb") as f:
+        good = f.read()
+    with open(zic_path, "rb") as f:
+        icon = f.read()
+    # the gain build moved to group 6, MODULATION on the MS-70CDR+; its id
+    # keeps its top byte 7
+    b = bytearray(good)
+    b[95] = 6
+    b[111:122] = b"MODULATION" + bytes(1)
+    b[8:12] = (zlib.crc32(bytes(b)[12:-16]) ^ 0xFFFFFFFF).to_bytes(4, "little")
+    odd = bytes(b)
+    check("the test file: group byte 6, id top byte 7",
+          odd[95] == 6 and odd[99] == 7)
+    check("it passes the envelope", pedal_diy.check_envelope(odd) == [],
+          repr(pedal_diy.check_envelope(odd)))
+    check("it fits the MS-70CDR+ (6 is MODULATION there)",
+          pedal_diy.check_model_fit(odd, "MS-70CDR+") == [])
+    check("its group fits the MS-70CDR+",
+          pedal_diy.check_group_for_model(odd, "MS-70CDR+") == [])
+    errs = pedal_diy.check_group_for_model(odd, "MS-80IR+")
+    check("its group does not fit the MS-80IR+ (6 is TOOL there), by the "
+          "group check alone",
+          len(errs) == 1 and "group name" in errs[0] and "TOOL" in errs[0],
+          repr(errs))
+    errs = pedal_diy.check_group_for_model(odd, "MS-60B+")
+    check("its group fits the MS-60B+ (6 is MODULATION there too)",
+          errs == [], repr(errs))
+
+    # one file name listed twice is refused by the list check, whatever the
+    # zoom-zt2 clone (both entries sit in their id's own section)
+    twice = make_flst([("DELAY.ZD2", "1.00", 0x08000010),
+                       ("DELAY.ZD2", "1.00", 0x08000011),
+                       ("CHORUS.ZD2", "1.00", 0x06000020),
+                       ("STOCKSFX.ZD2", "1.00", 0x07000001)])
+    ok, problems, _ = flst_check.validate_flst(twice)
+    check("a file name listed twice does not validate",
+          not ok and any("listed 2 times" in p for p in problems),
+          repr(problems))
+
+    zdir = tempfile.mkdtemp(prefix="oddgroup")
+    path = os.path.join(zdir, "XXGAIN.ZD2")
+    with open(path, "wb") as f:
+        f.write(odd)
+    with open(os.path.join(zdir, "XXGAIN.ZIC"), "wb") as f:
+        f.write(icon)
+    eid, gname = pedal_diy.read_zd2(path)
+    grammar = zoomzt2.zoomzt2()
+    mock = mock_pedal.MockPedal(files={fs.FLST_NAME: FLST_OLD})
+    sess = fs.FileSession(mock)
+    sess.pcmode_on()
+    patched = flst_check.grammar_has_group_patch()
+
+    # the dry run gives the same verdict as the real install, with no pedal
+    how, val, calls, text = _main(["install", path, "--dry-run"])
+    if patched:
+        check("with the group patch: install --dry-run passes, no pedal",
+              how == "returned" and val == pedal_diy.EXIT_OK
+              and "checks PASSED" in text and not calls,
+              "%s %r calls=%r %s" % (how, val, calls, text[-300:]))
+    else:
+        check("no group patch: install --dry-run is refused (exit 2), the "
+              "patch named, no pedal",
+              how == "exit" and val == pedal_diy.EXIT_REFUSED
+              and "zoom-zt2-group.patch" in text
+              and "checks PASSED" not in text and not calls,
+              "%s %r calls=%r %s" % (how, val, calls, text[-300:]))
+    out = io.StringIO()
+    rc = None
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = pedal_diy._execute(grammar, sess, "install", path, eid, gname)
+    except SystemExit as e:
+        rc = e.code
+
+    if not patched:
+        check("no group patch: the install is refused (exit 2)",
+              rc == pedal_diy.EXIT_REFUSED, "rc=%r" % (rc,))
+        check("no group patch: the refusal names the patch",
+              "zoom-zt2-group.patch" in out.getvalue(), out.getvalue()[-300:])
+        check("no group patch: the mock is untouched",
+              "XXGAIN.ZD2" not in mock.files
+              and mock.files.get(fs.FLST_NAME) == FLST_OLD
+              and not mock.wedged())
+        # a list that already holds such an entry is read short by the
+        # unpatched grammar: it must not validate, and the patch is named
+        at = FLST_OLD.index(b"DELAY.ZD2\x00") + 22
+        held = FLST_OLD[:at] + b"\x04" + FLST_OLD[at + 1:]
+        ok, problems, _ = flst_check.validate_flst(held)
+        check("no group patch: a list holding such an entry does not "
+              "validate, and the patch is named",
+              not ok and "zoom-zt2-group.patch" in " ".join(problems),
+              repr(problems))
+        return
+
+    check("install returns EXIT_OK", rc == pedal_diy.EXIT_OK, "rc=%r" % (rc,))
+    check("the file is byte-exact on the mock",
+          mock.files.get("XXGAIN.ZD2") == odd)
+    flst_installed = mock.files.get(fs.FLST_NAME)
+    ok, problems, entries = flst_check.validate_flst(flst_installed)
+    check("the effect list is valid after the install", ok, repr(problems))
+    added, removed = flst_check.diff_entries(FLST_OLD, flst_installed)
+    check("exactly one entry was added, in section 6 (the group byte), "
+          "with the id's top byte still 7",
+          not removed and len(added) == 1 and added[0][0] == 6
+          and added[0][1] == "XXGAIN.ZD2" and added[0][3] == eid
+          and (eid >> 24) == 7, repr(added))
+    check("the list check counts it as an id/section difference, not a "
+          "problem",
+          [e[1] for e in flst_check.id_section_mismatches(entries)]
+          == ["XXGAIN.ZD2"])
+
+    sess.pcmode_on()
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        rc = pedal_diy._execute(grammar, sess, "uninstall", path, eid, gname)
+    check("uninstall returns EXIT_OK", rc == pedal_diy.EXIT_OK, "rc=%r" % (rc,))
+    check("the files are gone and the list is byte-identical to before",
+          "XXGAIN.ZD2" not in mock.files and "XXGAIN.ZIC" not in mock.files
+          and mock.files.get(fs.FLST_NAME) == FLST_OLD)
+
+    # the installer's own guard: a list edit that files the new entry in
+    # any section but the header's group is refused before a write. The
+    # stand-in below files by the id's top byte (7), as a clone without the
+    # group patch would.
+    class _FilesByIdTopByte(object):
+        def add_effect_from_filename(self, data, filename):
+            return grammar.add_effect(data, "XXGAIN.ZD2", "1.00", eid, True,
+                                      (eid >> 24) & 0xFF)
+
+    mock2 = mock_pedal.MockPedal(files={fs.FLST_NAME: FLST_OLD})
+    sess2 = fs.FileSession(mock2)
+    sess2.pcmode_on()
+    out = io.StringIO()
+    rc = None
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            pedal_diy._compute_flst(_FilesByIdTopByte(), sess2, "install",
+                                    path, eid, gname)
+    except SystemExit as e:
+        rc = e.code
+    check("a new entry filed outside the header's section is refused "
+          "(exit 2), the two sections named",
+          rc == pedal_diy.EXIT_REFUSED
+          and "sits in section 7" in out.getvalue()
+          and "group byte is 6" in out.getvalue(),
+          "rc=%r %s" % (rc, out.getvalue()[-300:]))
+    check("that refusal wrote nothing",
+          mock2.files.get(fs.FLST_NAME) == FLST_OLD
+          and "XXGAIN.ZD2" not in mock2.files and not mock2.wedged())
 
 
 def s42_target_gate_per_model():
@@ -1746,7 +1991,7 @@ def s42_target_gate_per_model():
                 flst = make_flst([("STOCKX.ZD2", "1.00",
                                    (eid & 0xFF000000) | 1)])
                 mock = mock_pedal.MockPedal(files={fs.FLST_NAME: flst})
-                pedal_diy._connect = lambda: _FakePedal(mock)
+                pedal_diy._connect = lambda *a, **k: _FakePedal(mock)
                 out = io.StringIO()
                 try:
                     with contextlib.redirect_stdout(out), \
@@ -1790,7 +2035,7 @@ def s42_target_gate_per_model():
     def stop_after(pedal, expect_model=None, patch_scan=None, **kw):
         seen.append(kw.get("model_check"))
         raise _PedalReached("stop before PC mode")
-    pedal_diy._connect = _Unconnected
+    pedal_diy._connect = lambda *a, **k: _Unconnected()
     pedal_diy._autosave_off = stop_after
     fs.MidoTransport = lambda inport, outport: None
     try:
@@ -1978,7 +2223,8 @@ def main():
                      s39_rescue_which_pedal_guard,
                      s40_refusal_and_safe_abort_leave_pcmode,
                      s41_uninstall_patch_scan,
-                     s42_target_gate_per_model):
+                     s42_target_gate_per_model,
+                     s43_group_differs_from_id):
         scenario()
         print()
 

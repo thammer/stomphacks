@@ -4,7 +4,7 @@ Stomphacks is a set of tools and documentation for building your own effects for
 the Zoom MS Plus series pedals. You write the effect in C, the pipeline here
 compiles it and packs it into a ZD2 effect file (the container format the MS Plus
 pedals load), and you install it on your pedal over USB-MIDI. It was worked out
-and first hardware-tested on an MS-70CDR+; the tools and the gain examples have
+and first hardware-tested on an MS-70CDR+; the tools and the gain example have
 also run on an MS-50G+, an MS-60B+ and an MS-80IR+. Impulse responses are
 not handled yet, on any pedal.
 
@@ -21,8 +21,10 @@ effects and the documentation for how they work. The third was about ids and
 names, so that effects from different people can live on the same pedal, and it
 fixed a bug that reset the first knob of an effect after the tuner was used.
 The fourth fixed a build that failed when the project sits deep in a folder
-tree. This release adds the MS-80IR+ and the MS-60B+ as build targets, and
-more checks in the installer before it writes anything to a pedal.
+tree. The fifth added the MS-80IR+ and the MS-60B+ as build targets, and
+more checks in the installer before it writes anything to a pedal. This
+release lets the tools handle an effect whose group byte differs from the
+top byte of its id.
 
 The effect is `effects/gain/`: a level trim with a single knob (80 on the knob is
 unity gain, 100 is +3.5 dB, on the same curve as a stock Zoom VOL knob). It is
@@ -54,6 +56,36 @@ the split/swap/merge family). The container format facts behind the build
 live in [docs/zd2-format.md](docs/zd2-format.md).
 
 New in this release:
+
+* **Group byte and id can differ.** On an MS-70CDR+ the header byte at
+  `0x5F` sets an effect's browser group; the id's top byte matches it by
+  convention only. The
+  installer, the backup and the list check now handle an effect where the
+  two differ, also in an effect list another installer wrote. A `"group"`
+  line in the manifest builds such a file. The example is
+  `effects/gain-group6/` (`XXGAIN6`); it shares its id with `XXGAIN`, so
+  install one of the two. Install and uninstall were tested on an
+  MS-70CDR+ and an MS-50G+. See "One effect on several models" in
+  [docs/effect-ids.md](docs/effect-ids.md).
+
+  This needs a third fix in the zoom-zt2 clone. **If you already have a
+  clone, apply `tools-pedal/patches/zoom-zt2-group.patch` and run
+  `tools-pedal/zoomzt2_check.py`.** Without it the tools refuse such a file
+  or list before anything is written.
+* **One file name listed twice is refused** by the list check, the
+  installer and the backup. On an MS-70CDR+ such a list emptied a browser
+  column. If yours is refused, see "Installing and updating effects" in
+  [SAFETY.md](SAFETY.md).
+* **Several pedals connected.** The backup now refuses too, as the installer
+  already did, and `--port "<exact port name>" --expect-model MODEL` names
+  one for both. See item 6 of "Before anything else, every session" in
+  [SAFETY.md](SAFETY.md).
+
+Not handled yet, on any pedal: impulse responses. The build tools make no
+`.ZIR` file and the installer does not install one, so an effect that needs
+an impulse response cannot be built or installed with these tools.
+
+New in the fifth release:
 
 * **Four build targets.** A `model` line in the manifest picks `ms-70cdr+`
   (the default, which also serves the MS-50G+), `ms-50g+`, `ms-80ir+` or
@@ -112,16 +144,7 @@ New in this release:
 * **Safer advice in [SAFETY.md](SAFETY.md)** when the installer refuses
   because the effect list on the pedal does not validate: do not drive
   zoom-zt2 by hand (it reads such a list short and would write the short list
-  back), and leave the list as it is until you know the cause. One known
-  cause: a pedal where another installer has listed an effect under an id
-  whose top byte is not the entry's group section. On such a pedal the
-  installer here refuses both install and uninstall, and the backup tool
-  stops with `BACKUP INCOMPLETE` before it fetches the effect files. Nothing
-  is written to the pedal in either case.
-
-Not handled yet, on any pedal: impulse responses. The build tools make no
-`.ZIR` file and the installer does not install one, so an effect that needs
-an impulse response cannot be built or installed with these tools.
+  back), and leave the list as it is until you know the cause.
 
 New in the third release:
 
@@ -194,22 +217,28 @@ You need:
   and write the ZD2 file format, the pedal scripts use it for the MIDI
   transfers, and both import it from there.
 
-  The clone needs two fixes that are not merged upstream yet. The first is
+  The clone needs three fixes that are not merged upstream yet. The first is
   [pull request 112](https://github.com/mungewell/zoom-zt2/pull/112): without
   it, listing the files on the pedal can stop early, without an error, at a
   file with a 12-character name (the pedal's own effect list, `FLST_SEQ.ZT2`,
   is one), so a backup can end up incomplete. The second ships here as a
   patch file: without it, a message from the pedal that is not SysEx, which
   the pedal sometimes sends in the middle of a file check, crashes the check,
-  and a backup dies with the pedal's file session still open. Apply both in
-  the clone, then check:
+  and a backup dies with the pedal's file session still open. The third
+  ships as a patch file too: without it, zoom-zt2 takes the group of an
+  effect-list entry from the top byte of its id, so it reads a list short
+  when an effect's id has another top byte than the section it is listed
+  in. Apply all three in the clone, in this order, then check:
 
   ```
   git -C zoom-zt2 fetch origin pull/112/head
   git -C zoom-zt2 cherry-pick -n FETCH_HEAD
   git -C zoom-zt2 apply --ignore-whitespace ../tools-pedal/patches/zoom-zt2-receive-sysex.patch
+  git -C zoom-zt2 apply --ignore-whitespace ../tools-pedal/patches/zoom-zt2-group.patch
   .venv/bin/python3 tools-pedal/zoomzt2_check.py
   ```
+
+  A clone that already has the first two only needs the last two lines.
 
   The last command needs no pedal and must end with `zoomzt2_check: PASS`.
   Run it again after any `git pull` in the clone.

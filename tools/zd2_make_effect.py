@@ -5,8 +5,9 @@ The manifest's "model" line picks the pedal model the file is for:
 "ms-70cdr+" (the default) and "ms-50g+" share one file; "ms-60b+" and
 "ms-80ir+" each get their own (docs/building-effects.md). A "models" list
 instead builds one file per model into build/<model>/, each with that
-model's group number as the id's top byte (expand_models below; the
-offline checks: --selftest).
+model's group number as the id's top byte, or, with "one_id": true, with
+one id on every model and the group number in the header only
+(expand_models below; the offline checks: --selftest).
 
 You write the audio kernel in C and describe the effect (name, id, knobs,
 defaults) in a manifest.json; this tool compiles the kernel with the TI
@@ -597,8 +598,8 @@ def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
     # header's category name (that model's own group table) and its target
     # word (zd2_from_scratch.MODEL_TARGETS). Default: the MS-70CDR+, which
     # builds byte for byte what a manifest without the line always built.
-    # The MS-50G+ shares that table and target. The id's group byte must be
-    # a category of the model.
+    # The MS-50G+ shares that table and target. The group (the id's top byte,
+    # or the manifest's "group") must be a category of the model.
     # "target": the container's target word, when the model's default is
     # not what you want, e.g. "0x0200" for a file only an MS-80IR+ takes
     # (the default for that model, 0x0290, also carries the 0x0080 bit of
@@ -621,10 +622,31 @@ def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
         import zd2_from_scratch as _zfs
         try:
             _zfs.model_target(model, target)
-            if re.fullmatch(r"[0-9a-fA-F]{8}", m["id"]):
+            if (re.fullmatch(r"[0-9a-fA-F]{8}", m["id"])
+                    and m.get("group") is None):
                 _zfs.group_name(int(m["id"], 16) >> 24, model)
         except ValueError as e:
             problems.append(f"model: {e}")
+    # "group": the header group byte, a JSON integer, for an effect that
+    # keeps ONE id on every model while its group follows the model (a
+    # "models" manifest with "one_id": true sets it for each model, see
+    # expand_models). Without the key the group is the id's top byte, so a
+    # manifest without it builds byte for byte what it built before. With
+    # it the id's top byte need not be a category of the model (the other id
+    # checks still apply), and the group must be one.
+    group = m.get("group")
+    if group is not None:
+        if (not isinstance(group, int) or isinstance(group, bool)
+                or not 0 < group < 256):
+            problems.append("group must be an integer from 1 to 255, the "
+                            "header group byte, e.g. 6")
+            m["group"] = None
+        elif isinstance(m.get("model"), str):
+            import zd2_from_scratch as _zfs
+            try:
+                _zfs.group_name(group, m["model"])
+            except ValueError as e:
+                problems.append(f"group: {e}")
     # "icon_frames": the author's own icon, as PNG or PBM files (paths
     # relative to the manifest; Pillow names any netpbm file "PPM"), one per
     # frame of the standard DIY geometry and in its
@@ -1130,6 +1152,12 @@ def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
 # it the build refuses (it never picks a group itself). "per_model" may also
 # give a model its own "filename", "description" or "target". Each model's
 # files go to build/<model>/.
+# "one_id": true keeps the manifest's id, all 32 bits, on EVERY model: the
+# group is found the same way, but it goes into the file's header group byte
+# only (the manifest "group"), and the id's top byte stays the first
+# model's. Such a file's group byte and id top byte differ on a model that
+# numbers the group differently; the installer and the effect list take
+# that only with the zoom-zt2 group patch (docs/effect-ids.md).
 PER_MODEL_KEYS = ("group", "filename", "description", "target")
 
 
@@ -1141,6 +1169,9 @@ def expand_models(raw: dict) -> list:
     if "models" not in raw:
         if "per_model" in raw:
             raise ValueError('"per_model" needs a "models" list')
+        if "one_id" in raw:
+            raise ValueError('"one_id" needs a "models" list (a manifest '
+                             'for one model names its "group" instead)')
         return []
     from model_groups import MODEL_GROUP_NAMES
     problems = []
@@ -1162,6 +1193,12 @@ def expand_models(raw: dict) -> list:
     if "target" in raw:
         problems.append('"target" and "models" do not go together: give a '
                         'model its own target in "per_model"')
+    if "group" in raw:
+        problems.append('"group" and "models" do not go together: the '
+                        'group comes from the id and "per_model"')
+    one_id = raw.get("one_id", False)
+    if not isinstance(one_id, bool):
+        problems.append('"one_id" must be true or false')
     per = raw.get("per_model", {})
     if not isinstance(per, dict):
         problems.append('"per_model" must map a model name to its settings')
@@ -1216,8 +1253,13 @@ def expand_models(raw: dict) -> list:
         m = json.loads(json.dumps(raw))
         m.pop("models")
         m.pop("per_model", None)
+        m.pop("one_id", None)
         m["model"] = x
-        m["id"] = f"{(found[0] << 24) | (eid & 0xFFFFFF):08x}"
+        if one_id:
+            m["id"] = f"{eid:08x}"
+            m["group"] = found[0]
+        else:
+            m["id"] = f"{(found[0] << 24) | (eid & 0xFFFFFF):08x}"
         for k in ("filename", "description", "target"):
             if k in settings:
                 m[k] = settings[k]
@@ -1268,6 +1310,23 @@ def selftest() -> int:
     check("MS-50G+ from an MS-70CDR+ id: same id",
           dict(expand_models(dict(gain, models=["ms-70cdr+", "ms-50g+"])))
           ["ms-50g+"]["id"] == "07001000")
+    one = {x: m for x, m in expand_models(dict(three, one_id=True))}
+    check("one_id: every model keeps the id 07001000",
+          all(m["id"] == "07001000" for m in one.values()))
+    check("one_id: the group goes into \"group\": 7, 9 (SFX), 6 (TOOL)",
+          [one[x]["group"] for x in ("ms-70cdr+", "ms-60b+", "ms-80ir+")]
+          == [7, 9, 6])
+    check("one_id: no one_id key left, per-model filename kept",
+          all("one_id" not in m for m in one.values())
+          and one["ms-80ir+"]["filename"] == "XXGAIN80")
+    check("without one_id no manifest carries a group",
+          all("group" not in m for m in got.values()))
+    check("one_id without \"models\": refused",
+          refused(dict(gain, one_id=True), "needs a \"models\" list"))
+    check("one_id that is not true or false: refused",
+          refused(dict(three, one_id="yes"), "must be true or false"))
+    check("\"group\" beside \"models\": refused",
+          refused(dict(three, group=9), "do not go together"))
     check("SFX on the MS-80IR+ without a per_model group: refused",
           refused(dict(gain, models=["ms-70cdr+", "ms-80ir+"]),
                   "has no group named SFX"))
@@ -1949,7 +2008,10 @@ def finalize_container(m: dict, builddir: Path, report: list) -> Path:
     config = zoomzt2.ZD2.parse_file(str(src))
 
     config["id"] = int(m["id"], 16)
-    config["group"] = int(m["id"], 16) >> 24
+    # the header group byte: the manifest's "group" when it names one, else
+    # the id's top byte
+    config["group"] = (m["group"] if m.get("group") is not None
+                       else int(m["id"], 16) >> 24)
     # name is CString + namepad filling to 11 bytes (decode_effect.py's
     # --force-name recipe)
     config["name"] = m["name"][:11]
@@ -2060,7 +2122,7 @@ def finalize_container(m: dict, builddir: Path, report: list) -> Path:
     # @122 bytes: a file for the MS-80IR+ that says 0x0090 fails the build
     # here, and so does an MS-60B+ file whose @122 tag the pack lost.
     warns = zd2_from_scratch.verify_envelope(dst.read_bytes(), m["model"],
-                                             m.get("target"))
+                                             m.get("target"), m.get("group"))
     raw = dst.read_bytes()
     report.append(f"container: id 0x{m['id']}, name '{m['name']}', "
                   f"{len(m['params'])}-param PRME/PRMJ, TXE1/TXJ1 set, "
@@ -2267,7 +2329,7 @@ def build_effect(m: dict, mpath: Path, builddir: Path) -> None:
     template.write_bytes(zd2_from_scratch.build_template(
         name=m["name"], eid=int(m["id"], 16),
         version=m.get("version", "1.00"), model=m["model"],
-        target=m.get("target")))
+        target=m.get("target"), group=m.get("group")))
     # --no-strip here: the verify stages want symbol-rich intermediates;
     # the SHIPPED container is stripped once, in finalize_container
     # (manifest "strip", default true).

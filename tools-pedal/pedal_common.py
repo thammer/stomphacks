@@ -33,11 +33,15 @@ meant for one can land on the other. The pedal tells which model it is in its
 MIDI identity reply, so `assert_pedal_identity()`:
 
   1. refuses when more than one MS Plus port is present (unplug the pedal you
-     are not working on);
+     are not working on, or name it with `--port "<exact name>"` together
+     with `--expect-model`: then exactly that port is opened, and the model
+     is checked on it before anything else is sent);
   2. requires a parseable identity reply from a KNOWN model: an unknown or
      unparseable device is refused, not assumed to be friendly;
   3. refuses when the caller named an expected model (`--expect-model` on
-     tools-pedal/pedal_diy.py) and the pedal is another one.
+     tools-pedal/pedal_diy.py and tools-pedal/backup_pedal.py) and the pedal
+     is another one. Two pedals of the SAME model look alike here: only the
+     port name tells them apart.
 
 The model table follows zoom-explorer's (src/miditools.ts).
 """
@@ -129,15 +133,147 @@ def assert_single_pedal_port():
             "  Every SysEx is addressed to the FAMILY byte 0x6E with no model "
             "byte, and the connect helper takes the FIRST matching port, so a "
             "command meant for one pedal can land on the other.\n"
-            "  UNPLUG the pedal you are not working on and retry."
+            "  UNPLUG the pedal you are not working on and retry, or, with "
+            "backup_pedal.py and pedal_diy.py install/uninstall/writetest, "
+            "name one: --port \"<exact name>\" --expect-model MODEL."
             % (len(ports), ", ".join(repr(p) for p in ports)))
 
 
-def assert_pedal_identity(pedal, expect_model=None, timeout=3.0):
+# The port pin: `--port "<exact name>"` with `--expect-model MODEL`, for a
+# computer with more than one MS Plus pedal. resolve_pedal_ports decides
+# (opens nothing), connect_pedal opens exactly that name on both sides,
+# assert_pedal_identity then checks the model on THAT port before anything
+# else is sent. Without --port everything behaves as before: more than one
+# MS Plus port is refused.
+
+PORT_FLAG = "--port"
+
+
+class PortPinError(Exception):
+    """A --port / --expect-model combination the pin refuses."""
+
+
+def _is_ms_plus_name(name):
+    return any(h in name for h in MS_PLUS_PORT_HINTS)
+
+
+def resolve_pedal_ports(port=None, expect_model=None, in_names=None,
+                        out_names=None):
+    """Decide which (input, output) port pair a tool may open. Opens nothing.
+    Raises PortPinError on a refusal.
+
+    - No MS Plus port: refused.
+    - No `port`: exactly one MS Plus port, paired with exactly one output
+      (today's behaviour); more than one is refused.
+    - `port` given: `expect_model` is mandatory and must be a known model;
+      `port` is matched EXACTLY (never a prefix, never an index), must be an
+      MS Plus name, and must exist exactly once as an input AND once as an
+      output of that very name (on a system that names the two sides
+      differently this refuses; it never guesses).
+    The model itself is checked on the OPENED port by assert_pedal_identity.
+    """
+    ins = list(mido.get_input_names() if in_names is None else in_names)
+    outs = list(mido.get_output_names() if out_names is None else out_names)
+    mp_in = [p for p in ins if _is_ms_plus_name(p)]
+    mp_out = [p for p in outs if _is_ms_plus_name(p)]
+    if expect_model is not None and expect_model.upper() not in set(
+            n.upper() for n in known_model_names()):
+        raise PortPinError("--expect-model %r is not a known model"
+                           % expect_model)
+    if not mp_in:
+        raise PortPinError("no MS Plus pedal port (inputs seen: %s)" % ins)
+    if port is None:
+        if len(mp_in) > 1:
+            raise PortPinError(
+                "%d MS Plus ports %s: unplug the others, or pass "
+                "--port \"<exact name>\" with --expect-model"
+                % (len(mp_in), mp_in))
+        if len(mp_out) != 1:
+            raise PortPinError("MS Plus outputs %s do not pair with the one "
+                               "input %r" % (mp_out, mp_in[0]))
+        return mp_in[0], mp_out[0]
+    if expect_model is None:
+        raise PortPinError("--port needs --expect-model too")
+    if not _is_ms_plus_name(port):
+        raise PortPinError("--port %r is not an MS Plus pedal port" % port)
+    if ins.count(port) != 1 or outs.count(port) != 1:
+        raise PortPinError("--port %r must name exactly one input and one "
+                           "output (inputs %s, outputs %s)"
+                           % (port, ins, outs))
+    return port, port
+
+
+def opened_port_matches(pedal, port):
+    """After a pinned connect: is THAT port open on both sides?"""
+    return (getattr(pedal.inport, "name", None) == port
+            and getattr(pedal.outport, "name", None) == port)
+
+
+def connect_pedal(pedal, port=None, expect_model=None):
+    """Open the pedal's MIDI port pair on a zoomzt2 object. Returns True, or
+    exits with a REFUSED message (callers turn it into exit 2).
+
+    `port` None: as before, the one-pedal rule (assert_single_pedal_port)
+    first, then `pedal.connect()`, which takes the FIRST MS Plus port.
+    `port` given: resolve_pedal_ports decides with nothing opened (a missing
+    name, a name present twice, a name that is no MS Plus port, a name with
+    no output of its own, a missing or unknown --expect-model: all
+    REFUSED); then exactly that name is opened on both sides and checked."""
+    if port is None:
+        assert_single_pedal_port()
+        if not pedal.connect():
+            sys.exit("REFUSED: no pedal found (no MIDI port matching the MS "
+                     "Plus series); connect the pedal and retry")
+        return True
+    try:
+        pin, pout = resolve_pedal_ports(port, expect_model)
+    except PortPinError as e:
+        sys.exit("REFUSED: %s\n  Nothing was opened." % e)
+    try:
+        pedal.inport = mido.open_input(pin)
+        pedal.outport = mido.open_output(pout)
+    except Exception as e:      # gone since the listing, or held by another program
+        for side in (getattr(pedal, "inport", None),
+                     getattr(pedal, "outport", None)):
+            try:
+                if side is not None and hasattr(side, "close"):
+                    side.close()
+            except Exception:
+                pass
+        pedal.inport = pedal.outport = None
+        sys.exit("REFUSED: could not open --port %r (%s). Nothing was sent."
+                 % (port, e))
+    if not opened_port_matches(pedal, port):
+        pedal.disconnect()
+        sys.exit("REFUSED: the MIDI library opened %r / %r, not the pinned "
+                 "--port %r. Nothing was sent."
+                 % (getattr(pedal.inport, "name", None),
+                    getattr(pedal.outport, "name", None), port))
+    return True
+
+
+def assert_pedal_identity(pedal, expect_model=None, timeout=3.0, port=None):
     """Identify the connected pedal and REFUSE unless it is a known model (and,
     when `expect_model` is given, that exact model). Fail-closed at every
-    branch. Returns the parsed identity dict on success."""
-    assert_single_pedal_port()
+    branch. Returns the parsed identity dict on success.
+
+    `port` (the --port pin, see connect_pedal): the one-MS-Plus-port rule is
+    replaced by "the opened port IS the pinned one", and the identity and
+    `expect_model` are then checked on that port, before anything else is
+    sent."""
+    if port is not None:
+        if expect_model is None:
+            pedal.disconnect()
+            sys.exit("REFUSED: --port needs --expect-model too. Nothing was "
+                     "sent.")
+        if not opened_port_matches(pedal, port):
+            pedal.disconnect()
+            sys.exit("REFUSED: --port %r was pinned but the open port is %r "
+                     "/ %r. Nothing was sent."
+                     % (port, getattr(pedal.inport, "name", None),
+                        getattr(pedal.outport, "name", None)))
+    else:
+        assert_single_pedal_port()
 
     while pedal.inport.poll() is not None:      # drain before asking
         pass
@@ -261,7 +397,7 @@ def autosave_ack_miss_line(kind, value, elapsed_s, timeout,
 
 
 def assert_autosave_off(pedal, timeout=2.0, expect_model=None,
-                        _clock=None, _sleep=None):
+                        _clock=None, _sleep=None, port=None):
     """Identify the pedal, then force autosave OFF and REQUIRE the pedal to
     confirm it. Exits (2) if either cannot be confirmed: fail-closed, because
     the alternative is the brick path.
@@ -270,9 +406,12 @@ def assert_autosave_off(pedal, timeout=2.0, expect_model=None,
     calls this guard gets it. `expect_model` ("MS-70CDR+", "MS-50G+", ...)
     also pins the model when the caller knows which pedal it means.
 
+    `port` is the --port pin (see connect_pedal); the identity is checked on
+    that port.
+
     Returns the identity dict on success (callers may ignore it).
     """
-    info = assert_pedal_identity(pedal, expect_model=expect_model)
+    info = assert_pedal_identity(pedal, expect_model=expect_model, port=port)
     print("pedal: %s (fw %s)" % (info["name"], info["version"]))
 
     pedal.outport.send(mido.Message("sysex", data=EDIT_ENABLE))
@@ -314,10 +453,195 @@ def assert_autosave_off(pedal, timeout=2.0, expect_model=None,
              "retry." % timeout)
 
 
+def pin_selftest():
+    """The --port pin on FAKE port lists and a FAKE pedal: every refusal and
+    the pass. No MIDI port is opened. Returns True when every case holds;
+    run by this file's --selftest and by the backup and install selftests."""
+    import contextlib
+    import io
+    ok = True
+    A = "ZOOM MS Plus Series A"
+    B = "ZOOM MS Plus Series B"
+    K = "Some Keyboard"
+    print("the --port pin, fake port lists:")
+
+    def refused(label, *args):
+        try:
+            got = resolve_pedal_ports(*args)
+            good, what = False, "passed: %r" % (got,)
+        except PortPinError as e:
+            good, what = True, str(e)[:60]
+        print("  %-52s [%s] %s" % (label, "OK" if good else "FAIL", what))
+        return good
+
+    def passes(label, want, *args):
+        try:
+            got = resolve_pedal_ports(*args)
+            good, what = got == want, repr(got)
+        except PortPinError as e:
+            good, what = False, "refused: %s" % e
+        print("  %-52s [%s] %s" % (label, "OK" if good else "FAIL", what))
+        return good
+
+    ok &= passes("one MS Plus port, no --port: that pair", (A, A),
+                 None, None, [A, K], [A, K])
+    ok &= refused("two MS Plus ports, no --port: refused",
+                  None, None, [A, B], [A, B])
+    ok &= refused("--port without --expect-model: refused",
+                  A, None, [A, B], [A, B])
+    ok &= refused("--port without --expect-model, one port: refused",
+                  A, None, [A], [A])
+    ok &= passes("--port A --expect-model, two ports: A", (A, A),
+                 A, "MS-70CDR+", [A, B], [A, B])
+    ok &= refused("--port with an unknown model: refused",
+                  A, "MS-1", [A, B], [A, B])
+    ok &= refused("--port naming a port that is absent: refused",
+                  "ZOOM MS Plus Series C", "MS-70CDR+", [A, B], [A, B])
+    ok &= refused("--port naming a port listed twice: refused",
+                  A, "MS-70CDR+", [A, A, B], [A, B])
+    ok &= refused("--port with no output of that name: refused",
+                  A, "MS-70CDR+", [A, B], [B])
+    ok &= refused("--port naming no MS Plus port: refused",
+                  K, "MS-70CDR+", [A, K], [A, K])
+    ok &= refused("--port as a prefix of a name: refused",
+                  "ZOOM MS Plus", "MS-70CDR+", [A, B], [A, B])
+    ok &= refused("no MS Plus port at all: refused", None, None, [K], [K])
+
+    class _Port(object):
+        """A fake port. An output with a `peer` and a `reply` answers every
+        message sent on it by queueing `reply` on the peer input."""
+        def __init__(self, name, peer=None, reply=None):
+            self.name, self.sent, self.queue = name, [], []
+            self.peer, self.reply = peer, reply
+
+        def send(self, msg):
+            self.sent.append(msg)
+            if self.peer is not None and self.reply is not None:
+                self.peer.queue.append(mido.Message("sysex", data=self.reply))
+
+        def poll(self):
+            return self.queue.pop(0) if self.queue else None
+
+    class _Pedal(object):
+        def __init__(self, name_in, name_out, reply=None):
+            self.inport = _Port(name_in)
+            self.outport = _Port(name_out, self.inport, reply)
+            self.disconnected = False
+
+        def disconnect(self):
+            self.disconnected = True
+
+    def exits(label, fn):
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                fn()
+            good, what = False, "no refusal"
+        except SystemExit as e:
+            good, what = isinstance(e.code, str) and "REFUSED" in e.code, \
+                str(e.code)[:60]
+        print("  %-52s [%s] %s" % (label, "OK" if good else "FAIL", what))
+        return good
+
+    print("the --port pin, fake pedal:")
+    p = _Pedal(B, B)
+    ok &= exits("identity on a pedal that opened B, pinned A: refused",
+                lambda: assert_pedal_identity(p, "MS-70CDR+", 0.01, port=A))
+    good = p.disconnected and not p.outport.sent
+    ok &= good
+    print("  %-52s [%s]" % ("  ... nothing sent, disconnected",
+                            "OK" if good else "FAIL"))
+    p = _Pedal(A, A)
+    ok &= exits("identity with --port but no --expect-model: refused",
+                lambda: assert_pedal_identity(p, None, 0.01, port=A))
+    good = not p.outport.sent
+    ok &= good
+    print("  %-52s [%s]" % ("  ... nothing sent", "OK" if good else "FAIL"))
+    cdr = bytes([0x7E, 0x00, 0x06, 0x02, 0x52, 0x6E, 0x00, 0x26, 0x00,
+                 0x31, 0x2E, 0x32, 0x30])          # an MS-70CDR+, fw 1.20
+    g50 = bytes([0x7E, 0x00, 0x06, 0x02, 0x52, 0x6E, 0x00, 0x23, 0x00,
+                 0x31, 0x2E, 0x34, 0x30])          # an MS-50G+, fw 1.40
+    p = _Pedal(A, A, reply=cdr)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            info = assert_pedal_identity(p, "MS-70CDR+", 0.5, port=A)
+        good = (info["name"] == "MS-70CDR+" and len(p.outport.sent) == 1
+                and list(p.outport.sent[0].data) == IDENTITY_REQUEST)
+        what = "%s, %d sent" % (info["name"], len(p.outport.sent))
+    except SystemExit as e:
+        good, what = False, str(e.code)[:60]
+    ok &= good
+    print("  %-52s [%s] %s" % ("pinned A answers MS-70CDR+ as expected: passes",
+                               "OK" if good else "FAIL", what))
+    print("  %-52s [%s]" % ("  ... the identity request is the only message",
+                            "OK" if good else "FAIL"))
+    p = _Pedal(A, A, reply=g50)
+    ok &= exits("pinned A answers MS-50G+, expected MS-70CDR+: refused",
+                lambda: assert_pedal_identity(p, "MS-70CDR+", 0.5, port=A))
+    good = p.disconnected and len(p.outport.sent) == 1
+    ok &= good
+    print("  %-52s [%s]" % ("  ... only the identity request sent",
+                            "OK" if good else "FAIL"))
+
+    real = (mido.get_input_names, mido.get_output_names,
+            mido.open_input, mido.open_output)
+    opened = []
+    try:
+        mido.get_input_names = lambda: [A, B]
+        mido.get_output_names = lambda: [A, B]
+
+        def _open(name):
+            opened.append(name)
+            return _Port(name)
+        mido.open_input = mido.open_output = _open
+        p = _Pedal(None, None)
+        ok &= exits("connect, two ports, --port without model: refused",
+                    lambda: connect_pedal(p, A, None))
+        good = not opened
+        ok &= good
+        print("  %-52s [%s]" % ("  ... nothing opened", "OK" if good else "FAIL"))
+        p = _Pedal(None, None)
+        try:
+            good = connect_pedal(p, A, "MS-70CDR+") is True \
+                and opened == [A, A] and opened_port_matches(p, A)
+        except SystemExit as e:
+            good = False
+        ok &= good
+        print("  %-52s [%s] %s" % ("connect --port A --expect-model: A, both "
+                                   "sides", "OK" if good else "FAIL", opened))
+        del opened[:]
+        p = _Pedal(None, None)
+        ok &= exits("connect, two ports, no --port: refused",
+                    lambda: connect_pedal(p, None, None))
+        good = not opened
+        ok &= good
+        print("  %-52s [%s]" % ("  ... nothing opened", "OK" if good else "FAIL"))
+        mido.open_input = mido.open_output = lambda name: _Port(B)
+        p = _Pedal(None, None)
+        ok &= exits("connect --port A, the library opens B: refused",
+                    lambda: connect_pedal(p, A, "MS-70CDR+"))
+        good = p.disconnected and not p.outport.sent
+        ok &= good
+        print("  %-52s [%s]" % ("  ... nothing sent, disconnected",
+                                "OK" if good else "FAIL"))
+
+        def _gone(name):
+            raise IOError("port %r is gone" % name)
+        mido.open_input = mido.open_output = _gone
+        p = _Pedal(None, None)
+        ok &= exits("connect --port A, the open fails: refused",
+                    lambda: connect_pedal(p, A, "MS-70CDR+"))
+    finally:
+        (mido.get_input_names, mido.get_output_names,
+         mido.open_input, mido.open_output) = real
+    return ok
+
+
 def _selftest():
     """Prove the guards' decision logic, incl. the branches that cannot be
     exercised on hardware. Run: python tools-pedal/pedal_common.py --selftest"""
     ok = True
+    ok &= pin_selftest()
 
     print("autosave ACK decoder:")
     real_off = bytes([0x52, 0x00, 0x6E, 0x64, 0x20, 0x01, 0x64, 0x0F,

@@ -1,0 +1,24 @@
+{
+  "name": "DIY Gain 6",
+  "filename": "XXGAIN6",
+  "id": "07001000",
+  "group": 6,
+  "author": "waveformer",
+  "version": "1.00",
+  "display": "DIY GAIN 6",
+  "badge": "SH",
+  "description": "The DIY Gain example with a header group byte of its own: the same kernel and the same id as effects/gain, filed under MODULATION (group 6) while the id's top byte stays 7. Install it or XXGAIN, not both, since the two share one id.",
+  "dspload": 8,
+  "kernel": "../gain/gain.c",
+  "state_bytes": 16,
+  "scaffold": "cleanroom",
+  "params": [
+    {
+      "name": "Level",
+      "max": 100,
+      "default": 80,
+      "curve": "stock_vol",
+      "explanation": "Output level. 80 is unity gain, 100 is +3.5 dB."
+    }
+  ]
+}

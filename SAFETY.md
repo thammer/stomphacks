@@ -151,6 +151,26 @@ and the effect list itself in FLST_SEQ.ZT2:
    Sometimes Chrome might hold the MIDI port even after the tab is closed. 
    If you suspect that is the case, restart Chrome).
 
+6. Connect one MS Plus pedal at a time. With two or more connected, the
+   session opener, the backup, the installer and `readback.py` refuse before
+   they open any port, and the refusal lists the MS Plus port names it
+   found. When the other pedals have to stay connected, the backup and the
+   installer can name the one to work on with both options:
+
+   ```
+   .venv/bin/python3 tools-pedal/backup_pedal.py <output-dir> --port "<exact port name>" --expect-model MS-70CDR+
+   .venv/bin/python3 tools-pedal/pedal_diy.py install <FILE.ZD2> --port "<exact port name>" --expect-model MS-70CDR+
+   ```
+
+   `--port` without `--expect-model` is refused, and so is a name that is not
+   listed exactly once as an MS Plus input and output. After opening that
+   port, the tool asks the pedal which model it is before it sends anything
+   else, and stops if it is not the model named. Two pedals of the same
+   model look alike to that check, so never keep two of one model connected.
+   `safe_connect.py`, `readback.py` and `pedal_diy.py rescue` take no
+   `--port`: for them, connect only the one pedal. `--port` has been used on
+   Linux only.
+
 ## Installing and updating effects
 
 Install and uninstall your own effects with the DIY installer:
@@ -192,8 +212,17 @@ the pedal at all, run `pedal_diy.py classify MYGAIN.ZD2`.
 If it says the effect list on the pedal does not validate (this can happen
 when another installer or editor has written an entry to the list):
 
-* Do not edit that list with zoom-zt2 by hand. The stock tool reads such a
-  list short and would write the short list back to the pedal.
+* Read the message first. If it names
+  `tools-pedal/patches/zoom-zt2-group.patch`, your zoom-zt2 clone does not
+  have the group fix: apply that patch, run `tools-pedal/zoomzt2_check.py`,
+  and try again. With the fix, a list holding an entry whose id's top byte
+  differs from its section is read whole.
+* If it says a file name is listed twice: the installer and the list check
+  refuse such a list, and the backup stops on it. On one MS-70CDR+ (firmware 1.20) it emptied
+  a whole browser column until the list was restored.
+* Do not edit that list with zoom-zt2 by hand. Without the group fix it
+  reads such a list short and would write the short list back to the pedal,
+  and a hand edit skips every check here either way.
 * A full backup with `backup_pedal.py` stops with `BACKUP INCOMPLETE` on such
   a list, because it checks its file walk against that same list. It keeps
   the downloaded list file and its wire log.
@@ -345,7 +374,8 @@ This one is not hypothetical: it cost a few dead audio engines to learn, and
 it bites even a plain gain effect.
 
 The pedal instantiates and runs an effect the moment you scroll onto it in the
-effect browser (the live preview in point 6 above), so a freshly instantiated
+effect browser (the live preview in step 6 of "Installing and updating
+effects"), so a freshly instantiated
 effect runs BEFORE its parameters and coefficients are necessarily real. Pass those uninitialised
 values straight through and you put an infinity or a NaN (not-a-number) on the
 audio bus; the firmware's float state then latches silent until you

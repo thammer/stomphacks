@@ -115,8 +115,10 @@ the pedal numbers differently (see "Installing on an untested model" in
 [SAFETY.md](../SAFETY.md)). The MS-80IR+ needs its own file: `"model": "ms-80ir+"` writes that
 pedal's target word (`0x0290`) and its category names. It has four
 categories only, AMP (`04`), TOOL (`06`), DELAY (`08`) and AMBIENCE (`0f`),
-so the id's top byte must be one of those; the build refuses any other
-group for that model. A utility effect such as a gain goes under TOOL,
+so the file's group must be one of those; the build refuses any other
+group for that model. The group is the id's top byte, or the manifest's
+own `"group"` when it has one (see "One build file for several models").
+A utility effect such as a gain goes under TOOL,
 where the pedal keeps its own utility effects.
 [effects/gain-ms80ir](../effects/gain-ms80ir/manifest.json) is the gain
 example built that way: the same kernel, id `06001000`, file `XXGAIN80`.
@@ -125,8 +127,7 @@ pedal's category names have run on an MS-80IR+ (firmware 1.10), but those
 files had the two values set by hand after the build. A file from this
 `model` line, the `XXGAIN80` example, has been installed on an MS-80IR+
 (firmware 1.10) with `pedal_diy.py`, read back byte-identical, used in the
-current patch and heard working, and uninstalled (the README's "Hardware
-runs for this release").
+current patch and heard working, and uninstalled.
 
 `0x0290` also has bit `0x0080` set, the bit every stock effect of the other
 three models has, so the target alone does not keep such a file off them;
@@ -162,8 +163,7 @@ effect files (84 of the 98 carry target `0x00a0`; the other 14, the bass
 amps among them, carry `0x0080`). The `XXGAIN60` example has been installed
 on an MS-60B+ (firmware 1.20) with `pedal_diy.py`, read back byte-identical,
 used in the current patch with its Level measured (3.6 dB left and 3.5 dB
-right between Level 80 and 100), and uninstalled (the README's "Hardware
-runs for this release"). That is one file in the SFX group; the other ten
+right between Level 80 and 100), and uninstalled. That is one file in the SFX group; the other ten
 groups have not been run there. Every model not listed here is refused.
 
 ### One build file for several models
@@ -192,6 +192,28 @@ names one of its own groups; without it the build refuses, and it never picks
 a group by itself. `per_model` can also give a model its own `filename`,
 `description` or `target`. `model` and a top-level `target` cannot be used
 together with `models`.
+
+To keep ONE id on every model, add `"one_id": true`:
+
+```json
+"id": "07001000",
+"models": ["ms-70cdr+", "ms-60b+", "ms-80ir+"],
+"one_id": true,
+"per_model": {
+  "ms-80ir+": {"group": "TOOL"}
+}
+```
+
+The groups are found the same way, but each model's group number goes into
+the file's header only (the group byte at `0x5F` and the group name), and
+every file keeps the id `07001000`. On the MS-60B+ the file then has group
+byte `09` and id top byte `07`. Installing such a file, and reading the
+effect list of a pedal that holds one, needs the group fix in the zoom-zt2
+clone (`tools-pedal/patches/zoom-zt2-group.patch`). A manifest for a single
+model can do the same with `"group"`, the header group as a number, for
+example `"model": "ms-60b+", "id": "07001000", "group": 9`. Such a file has
+been installed and uninstalled on an MS-70CDR+ and an MS-50G+ only; on the
+MS-60B+ and the MS-80IR+ it has not been tried.
 
 Each model's files go to `build/<model>/`, for example
 `build/ms-60b+/XXGAIN.ZD2`. The MS-70CDR+ file also serves the MS-50G+, as
@@ -485,11 +507,14 @@ The build is not done until every check in `build/REPORT.md` passes:
 * CRC, and a byte-exact container round-trip.
 * The container envelope: the constant 120 at header offset 4, a valid
   checksum, the MS Plus target bit, sections that tile the file exactly to
-  the trailer, the constant-zero header bytes, a group byte that matches the
-  effect ID, and a printable name and version. The icon's structure is
-  checked the same way (the pedal parses it too). Every stock effect and
-  icon satisfies these invariants, the build fails if its output does not,
-  and the installer independently refuses to upload a file that fails them.
+  the trailer, the constant-zero header bytes, the group byte the build
+  asked for (the id's top byte, or the manifest's own group), and a
+  printable name and version. The icon's structure is checked the same way (the pedal parses it too). Every stock effect and
+  icon satisfies these invariants, and the build fails if its output does
+  not. The installer checks the same envelope independently before an
+  upload; for the group it checks the group byte and name against the
+  connected pedal's model, and, with the group fix in the zoom-zt2 clone,
+  accepts a group that differs from the id's top byte.
 
 A build with a failed check never goes near a pedal, and never gets
 distributed. See [ip-and-licensing.md](ip-and-licensing.md).

@@ -13,7 +13,7 @@
       "region": "0x1400-0x1fff",
       "note": "Reserved. Do not pick ids from it."
     },
-    "note": "Author identity is the low16 range; the group byte (top byte of the id) is the on-pedal category and is set per target pedal. Nothing with low16 < 0x2000 is distributed (neither the effect nor a patch that references it): 0x1000-0x13ff is the playground, free to use on your own pedal, and 0x1400-0x1fff is reserved. Distributed effects live in an author range at 0x2000 or above. Do not pick one yourself: open an issue in this repo to get a range assigned."
+    "note": "Author identity is the low16 range; the id's top byte is the on-pedal category by convention (on an MS-70CDR+ the header group byte at 0x5F is what places the effect, see docs/effect-ids.md) and is set per target pedal. Nothing with low16 < 0x2000 is distributed (neither the effect nor a patch that references it): 0x1000-0x13ff is the playground, free to use on your own pedal, and 0x1400-0x1fff is reserved. Distributed effects live in an author range at 0x2000 or above. Do not pick one yourself: open an issue in this repo to get a range assigned."
   },
   "filename_prefixes": {
     "doc": "docs/id-scheme.md",
@@ -48,9 +48,11 @@
       "url": "https://github.com/jools-reverb"
     },
     {
+      "nickname": "Pusheraa",
       "low16": "0x6200-0x62ff",
-      "status": "reserved",
-      "note": "Reserved. Do not pick ids from it."
+      "prefix": "PU",
+      "status": "assigned",
+      "url": "https://zoomeffectmanager.com/"
     },
     {
       "nickname": "matheusbrasil",

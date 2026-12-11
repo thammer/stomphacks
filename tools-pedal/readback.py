@@ -15,6 +15,9 @@ Usage (from the repo root):
     .venv/Scripts/python.exe tools-pedal/readback.py NAME.ZD2 OUT/PATH.ZD2   # Windows
     ... --force            overwrite an existing destination (opt-in)
 
+With more than one MS Plus pedal connected it refuses before it opens any
+port (it takes no --port): connect only the pedal you mean.
+
 Exit codes: 0 = downloaded; 1 = not found on the pedal (also the ABSENCE
 check after an uninstall: an expected, useful result); 2 = usage/refusal.
 """
@@ -27,6 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "zoom-zt2"))
 
 import zoomzt2  # noqa: E402
+import pedal_common  # noqa: E402
 
 
 def main():
@@ -45,6 +49,15 @@ def main():
         print("REFUSING to overwrite %s. Point at a fresh path (or pass "
               "--force). This guard is what stops a STALE readback being "
               "mistaken for a fresh download." % out, file=sys.stderr)
+        return 2
+    # Before any port opens: with two or more MS Plus pedals connected,
+    # pedal.connect() would read from whichever comes first, and an ABSENT
+    # from another pedal would look like a finished uninstall. Exit 2, never
+    # 1: exit 1 means ABSENT.
+    try:
+        pedal_common.assert_single_pedal_port()
+    except SystemExit as e:
+        print(e.code, file=sys.stderr)
         return 2
     out.parent.mkdir(parents=True, exist_ok=True)
 

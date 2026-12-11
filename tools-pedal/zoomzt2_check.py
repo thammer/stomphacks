@@ -3,9 +3,9 @@
 port and needs no pedal.
 
 The tools in tools-pedal/ use mungewell's zoom-zt2 (the `zoom-zt2/` clone in
-the repo root) for the pedal's file listing and file checks. Two fixes are
-needed in that clone, and a fresh `git clone` has neither until you apply
-them (README, "Getting started"):
+the repo root) for the pedal's file listing, its file checks and the effect
+list. Three fixes are needed in that clone, and a fresh `git clone` has none
+of them until you apply them (README, "Getting started"):
 
   1. The file listing (pull request 112 upstream). `file_wild()` read one
      byte past the 12-byte filename slot. With a 12-character name, such as
@@ -18,14 +18,23 @@ them (README, "Getting started"):
      such messages, and fails loudly after 16 in a row that are not SysEx.
      It has no timeout: like every read in zoom-zt2, it still waits for
      ever if the pedal sends nothing at all.
+  3. The group of an effect-list entry
+     (tools-pedal/patches/zoom-zt2-group.patch). Unpatched, the list
+     grammar takes an entry's group from the top byte of its id, so a list
+     holding an effect whose id's top byte differs from its section is read
+     short (everything after that entry is lost), and a new entry is filed
+     by the id. Patched, an entry's group is the section it sits in, and a
+     new entry is filed by the file's header group byte. The tools here
+     refuse to edit a list they cannot read whole, with or without this
+     fix; with it they can read and edit such a list.
 
 Run it after cloning zoom-zt2, after applying the fixes, and after any
 `git pull` in that clone:
     .venv/bin/python3 tools-pedal/zoomzt2_check.py
-It ends with "zoomzt2_check: PASS" when both fixes are in. Exit 0 = both in,
-1 = at least one is missing (it says which, and how to apply it). The PASS
-path is run against a patched clone by the repository's build check; the
-FAIL messages have been checked by reading the code, not yet by a run
+It ends with "zoomzt2_check: PASS" when all three fixes are in. Exit 0 = all
+in, 1 = at least one is missing (it says which, and how to apply it). The
+PASS path is run against a patched clone by the repository's build check;
+the FAIL messages have been checked by reading the code, not yet by a run
 against an unpatched clone.
 """
 import sys
@@ -145,15 +154,76 @@ def check_receive():
     return ok
 
 
+# Fix 3: an effect-list entry's group is its section
+
+def check_group():
+    if not hasattr(zoomzt2.zoomzt2, "remove_effect_from_config"):
+        print("  FAIL  zoomzt2 has no remove_effect_from_config(): the "
+              "patch is not applied")
+        return False
+    ok = True
+
+    def case(label, fn):
+        nonlocal ok
+        try:
+            good = fn()
+        except Exception as e:     # an unpatched path crashes here
+            good = False
+            label += f" ({type(e).__name__}: {e})"
+        print(f"  {'ok  ' if good else 'FAIL'}  {label}")
+        ok &= bool(good)
+
+    def entries(data):
+        return [(int(g["group"]), str(e["effect"]), int(e["id"]))
+                for g in zoomzt2.ZT2.parse(data)[1] for e in g["effects"]]
+
+    # Two sections; then the id's top byte of DELAY.ZD2 changed from 8 to
+    # 4 in the raw bytes (the id's last byte is 22 bytes after the name).
+    plain = zoomzt2.ZT2.build(
+        [dict(name="FLST_SEQ"),
+         [dict(group=6, groupname=6, effects=[
+             dict(effect="CHORUS.ZD2", version="1.00", id=0x06000020,
+                  installed=1)]),
+          dict(group=8, groupname=8, effects=[
+              dict(effect="DELAY.ZD2", version="1.00", id=0x08000010,
+                   installed=1),
+              dict(effect="ECHO.ZD2", version="1.00", id=0x08000030,
+                   installed=1)])]])
+    at = plain.index(b"DELAY.ZD2\x00") + 22
+    odd = plain[:at] + b"\x04" + plain[at + 1:]
+    want = [(6, "CHORUS.ZD2", 0x06000020), (8, "DELAY.ZD2", 0x04000010),
+            (8, "ECHO.ZD2", 0x08000030)]
+
+    case("a list with an id whose top byte differs from its section is "
+         "read whole", lambda: entries(odd) == want)
+    case("... and rebuilds byte for byte",
+         lambda: zoomzt2.ZT2.build(zoomzt2.ZT2.parse(odd)) == odd)
+    pedal = zoomzt2.zoomzt2()
+    case("a new entry is filed by the group it is given, not by its id",
+         lambda: entries(pedal.add_effect(odd, "NEW.ZD2", "1.00",
+                                          0x07001000, True, 6))
+         == [want[0], (6, "NEW.ZD2", 0x07001000)] + want[1:])
+    case("without a group it is filed by the id's top byte, as before",
+         lambda: (8, "NEW.ZD2", 0x08001000)
+         in entries(pedal.add_effect(odd, "NEW.ZD2", "1.00", 0x08001000)))
+    case("removing an entry leaves the rest as it was",
+         lambda: entries(pedal.remove_effect(odd, "ECHO.ZD2")) == want[:2])
+    return ok
+
+
 def main():
     print("1. the file listing (pull request 112)")
     listing_ok = check_listing()
     print("2. non-SysEx messages during a file check "
           "(patches/zoom-zt2-receive-sysex.patch)")
     receive_ok = check_receive()
+    print("3. an effect-list entry's group is its section "
+          "(patches/zoom-zt2-group.patch)")
+    group_ok = check_group()
     print()
-    if listing_ok and receive_ok:
-        print("zoomzt2_check: PASS - both fixes are in your zoom-zt2 clone")
+    if listing_ok and receive_ok and group_ok:
+        print("zoomzt2_check: PASS - all three fixes are in your zoom-zt2 "
+              "clone")
         return 0
     print("zoomzt2_check: FAIL - apply what is missing, from the repo root:")
     if not listing_ok:
@@ -162,6 +232,9 @@ def main():
     if not receive_ok:
         print("  git -C zoom-zt2 apply --ignore-whitespace "
               "../tools-pedal/patches/zoom-zt2-receive-sysex.patch")
+    if not group_ok:
+        print("  git -C zoom-zt2 apply --ignore-whitespace "
+              "../tools-pedal/patches/zoom-zt2-group.patch")
     print("  then run this check again.")
     return 1
 

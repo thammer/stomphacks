@@ -37,9 +37,10 @@ carries the group number too, by convention: it equals the byte at `0x5F` in
 all 633 stock files checked, but the pedal does not use it to place the
 effect (the tests below). The pedal's effect list (`FLST_SEQ.ZT2`) is split
 into group sections, and an effect's entry belongs in the section of its
-`0x5F` byte. Keep the two group bytes equal in your own effects too: it is
-Zoom's convention, and the build and install tools here keep all three
-equal.
+`0x5F` byte. The build tool here keeps the two group bytes equal unless the
+manifest sets `"group"` or asks for one id on every model (see "One effect
+on several models"); the installer always files the entry in the section of the `0x5F`
+byte.
 
 When they differ, one set of tests on one MS-70CDR+ (firmware 1.20) read as
 follows. The browser column followed the header byte at `0x5F`. It did not
@@ -102,15 +103,31 @@ copies of zoom-zt2, and other software built on the same assumption, read the
 id's top byte as the group, so a file whose id and header disagree is misread
 by them.
 
-The other scheme, one id on every model with only the header's group byte and
-group name changed per model, is not one the tools here produce or install
-today. The build tool derives the group byte from the id. The installer
-refuses a file whose group byte at offset 95 differs from its id's top byte,
-and refuses to edit an effect list that already holds an entry whose section
-differs from its id's top byte; the backup tool stops with `BACKUP
-INCOMPLETE` on such a list. Other installers can write such an entry. An
-older zoom-zt2 copy reads such a list short and writes the short list back
-(see "Installing and updating effects" in [SAFETY.md](../SAFETY.md)).
+The other scheme is one id on every model, with only the header's group byte
+and group name changed per model. The tools here handle it too:
+
+* **Build.** `"one_id": true` next to `models` in the manifest keeps the id
+  on every model and puts each model's group number in the header only. A
+  manifest for one model can name its header group itself with `"group"`, a
+  number (see "One build file for several models" in
+  [building-effects.md](building-effects.md)).
+* **Install.** The installer takes a file whose group byte at offset 95
+  differs from its id's top byte, as long as the group byte and group name
+  are a category of the connected pedal's model. The new effect-list entry
+  goes into the section of the group byte.
+* **Effect list and backup.** A list that holds such an entry is read,
+  checked, edited and backed up like any other. `tools/flst_check.py` prints
+  a note for each such entry.
+
+The installer, the list check and the backup need the group fix in the
+zoom-zt2 clone; the build does not, since it never reads or writes a list
+(`tools-pedal/patches/zoom-zt2-group.patch`, checked by
+`tools-pedal/zoomzt2_check.py`). Without it zoom-zt2 takes an entry's group
+from its id's top byte, reads such a list short and would write the short
+list back (see "Installing and updating effects" in
+[SAFETY.md](../SAFETY.md)). The tools here notice that: without the fix they
+refuse such a file and such a list before anything is written, and say which
+patch is missing.
 
 ## Picking an id
 
@@ -140,7 +157,8 @@ people.
    [id-scheme.md](id-scheme.md). The effects in this repo are examples, so they
    stay in the playground, with the SFX group byte `07` for the MS-70CDR+, at
    `07001000` (DIY Gain), `07001010` (WfSplit), `07001020` (WfMerge),
-   `07001030` (WfSwap) and `07001050` (Icon Gain). Copy the gain folder,
+   `07001030` (WfSwap) and `07001050` (Icon Gain); `XXGAIN6` reuses
+   `07001000` with group byte `06`. Copy the gain folder,
    and before you distribute, change the id to one in your own range and the
    `author` in the manifest to you.
 
@@ -152,8 +170,9 @@ people.
    it out and you lose it: the installer refuses, and a raw install with
    zoom-zt2 is then checked by nobody but you. Read why it refused first. If it
    says the effect list on the pedal does not validate, do not drive zoom-zt2 by
-   hand at all: the stock tool reads such a list short and would write the short
-   list back (see "Installing and updating effects" in [../SAFETY.md](../SAFETY.md)).
+   hand at all: without the group fix it reads such a list short and would
+   write the short list back, and a hand edit skips every check here either
+   way (see "Installing and updating effects" in [../SAFETY.md](../SAFETY.md)).
    See also [../tools-pedal/README.md](../tools-pedal/README.md).
 
 4. Do not collide with your own effects either. If you already have DIY effects

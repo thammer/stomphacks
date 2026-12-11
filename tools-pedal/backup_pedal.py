@@ -8,7 +8,8 @@ Downloads, into <output-dir>:
   - disk usage figure into disk-usage.txt
   - the raw wire log of the enumeration walk into walk-wire.log
 
-Read-only towards the pedal apart from the pcmode enter/leave handshake.
+Read-only towards the pedal apart from the pcmode enter/leave handshake
+and, with `--expect-model`, the MIDI identity request.
 This can take many minutes (150+ files over 512-byte SysEx blocks).
 
 COMPLETENESS GATE: the wildcard directory listing can end early. It
@@ -42,12 +43,32 @@ IMPORTANT: leave the pedal alone while this runs. The transfer library
 blocks forever on a lost connection, so rebooting or unplugging the pedal
 hangs the backup (kill it and restart; resume makes that cheap).
 
+WHICH PEDAL: the tool refuses before it opens any port when more than one
+MS Plus pedal is connected, because it connects to the first port with a
+Zoom name and could back up the wrong pedal. Unplug the others, or name
+the pedal's port with `--port "<exact name>"`: then exactly that port is
+opened, and `--expect-model` is required with it. With `--expect-model
+MODEL` it also asks the pedal which model it is and refuses unless it is
+that model; use it whenever you own more than one. `--port` is refused
+without `--expect-model`, and when the name is not listed exactly once as
+an MS Plus input and output (the names are those mido.get_input_names()
+prints).
+
 Usage:
   .venv/bin/python3 tools-pedal/backup_pedal.py <output-dir>
+  .venv/bin/python3 tools-pedal/backup_pedal.py <output-dir> --expect-model MS-70CDR+
+  .venv/bin/python3 tools-pedal/backup_pedal.py <output-dir> --port "<exact port name>" --expect-model MS-70CDR+
   .venv/bin/python3 tools-pedal/backup_pedal.py --selftest   # gate logic only,
                                                              # never touches a pedal
 
-Pedal-touching: read-only apart from the pcmode enter/leave handshake.
+Pedal-touching: read-only apart from the pcmode enter/leave handshake
+and, with `--expect-model`, the MIDI identity request.
+
+Exit codes: 0 = backup complete; 2 = refused before any pedal contact or
+by the which-pedal check (more than one MS Plus pedal without `--port`, a
+`--port` the pin refuses, an unknown device, another model than
+`--expect-model`), nothing read; any other non-zero =
+the backup failed or is incomplete.
 """
 
 import sys
@@ -59,6 +80,13 @@ sys.path.insert(0, str(ROOT / "zoom-zt2"))
 sys.path.insert(0, str(ROOT / "tools"))
 
 import zoomzt2  # noqa: E402
+import pedal_common  # noqa: E402
+
+USAGE_ERROR = "usage"
+
+# The options that pick and check the pedal (a script driving this tool may
+# read this line to know the tool takes them).
+PIN_OPTIONS = ("--port", "--expect-model")
 
 # Registered in the effect list but built into the pedal: no .ZD2 file
 # exists for it on the MS-70CDR+ or MS-50G+ (docs/effect-ids.md). Its .ZIC
@@ -361,6 +389,27 @@ def selftest():
 
     names = full
 
+    # A list entry whose id's top byte differs from its section (the id's
+    # top byte of DELAY.ZD2 changed from 8 to 4, in the raw bytes). With
+    # the zoom-zt2 group patch the list validates and the walk is complete;
+    # without it the list is refused and the message names the patch.
+    import flst_check
+    at = flst.index(b"DELAY.ZD2\x00") + 22
+    odd = flst[:at] + b"\x04" + flst[at + 1:]
+    ok, missing, _ = walk_is_complete(full, odd)
+    if flst_check.grammar_has_group_patch():
+        good = ok and not missing
+        what = "passes the gate (group patch applied)"
+    else:
+        good = (not ok) and "zoom-zt2-group.patch" in " ".join(missing)
+        what = "is refused and the patch is named (group patch not applied)"
+    print(f"an id whose top byte differs from its section {what}: "
+          f"{'PASS' if good else 'FAIL ' + str(missing)}")
+    if not good:
+        failures.append("a list with an id whose top byte differs from its "
+                        "section must validate with the group patch and be "
+                        "refused without it")
+
     ok, missing, _ = walk_is_complete(
         [n2 for n2 in names if n2 != "FLST_SEQ.ZT2"], flst)
     good = (not ok) and ("FLST_SEQ.ZT2" in missing)
@@ -411,6 +460,75 @@ def selftest():
     if not good:
         failures.append("the wire log must not crash on a non-SysEx message")
 
+    # The arguments: an output dir, optionally --expect-model with a known
+    # model and --port with it; a flag is never taken as the output dir.
+    P = "ZOOM MS Plus Series A"
+    cases = [
+        (["out"], (Path("out"), None, None, None)),
+        (["out", "--expect-model", "MS-70CDR+"],
+         (Path("out"), "MS-70CDR+", None, None)),
+        (["--expect-model", "ms-50g+", "out"],
+         (Path("out"), "ms-50g+", None, None)),
+        (["out", "--port", P, "--expect-model", "MS-70CDR+"],
+         (Path("out"), "MS-70CDR+", P, None)),
+        ([], (None, None, None, USAGE_ERROR)),
+        (["--help"], (None, None, None, USAGE_ERROR)),
+        (["a", "b"], (None, None, None, USAGE_ERROR)),
+        (["out", "--other", "x"], (None, None, None, USAGE_ERROR)),
+    ]
+    for argv, want in cases:
+        got = parse_args(argv)
+        good = got == want
+        print(f"arguments {argv}: {'PASS' if good else 'FAIL ' + repr(got)}")
+        if not good:
+            failures.append("arguments %r" % (argv,))
+    for argv in (["out", "--expect-model"], ["out", "--expect-model", "MS-1"],
+                 ["out", "--port", P],
+                 ["out", "--port", "--expect-model", "MS-70CDR+"],
+                 ["out", "--port", P, "--port", P,
+                  "--expect-model", "MS-70CDR+"]):
+        got = parse_args(argv)
+        good = got[0] is None and got[3] not in (None, USAGE_ERROR)
+        print(f"arguments {argv} refused: "
+              f"{'PASS' if good else 'FAIL ' + repr(got)}")
+        if not good:
+            failures.append("arguments %r must be refused" % (argv,))
+
+    # The which-pedal refusal: two MS Plus ports refuse before any port
+    # opens; one passes. The port list is faked, no pedal is touched.
+    real_names = pedal_common.mido.get_input_names
+    try:
+        pedal_common.mido.get_input_names = lambda: [
+            "ZOOM MS Plus Series MIDI 1", "ZOOM MS Plus Series MIDI 2"]
+        try:
+            pedal_common.assert_single_pedal_port()
+            good, why = False, "no refusal"
+        except SystemExit as e:
+            good, why = "2 MS Plus pedals" in str(e.code), str(e.code)[:60]
+        print(f"two pedals connected refused: "
+              f"{'PASS' if good else 'FAIL ' + why}")
+        if not good:
+            failures.append("two connected pedals must be refused")
+        pedal_common.mido.get_input_names = lambda: [
+            "ZOOM MS Plus Series MIDI 1", "Some Keyboard"]
+        try:
+            pedal_common.assert_single_pedal_port()
+            good = True
+        except SystemExit as e:
+            good = False
+        print(f"one pedal connected passes: {'PASS' if good else 'FAIL'}")
+        if not good:
+            failures.append("one connected pedal must pass")
+    finally:
+        pedal_common.mido.get_input_names = real_names
+
+    # The --port pin itself (pedal_common), on fake port lists and a fake
+    # pedal: every refusal and the pass, nothing opened.
+    good = pedal_common.pin_selftest()
+    print(f"the --port pin: {'PASS' if good else 'FAIL'}")
+    if not good:
+        failures.append("the --port pin")
+
     if failures:
         print("selftest: FAIL - " + "; ".join(failures))
         return 1
@@ -418,19 +536,87 @@ def selftest():
     return 0
 
 
+def _take_value(args, flag):
+    """(args without `flag VALUE`, VALUE, error). A flag given twice, or with
+    no value or a dash-prefixed one, is an error."""
+    if args.count(flag) > 1:
+        return args, None, "%s given twice" % flag
+    if flag not in args:
+        return args, None, None
+    i = args.index(flag)
+    if i + 1 >= len(args) or args[i + 1].startswith("-") or not args[i + 1]:
+        return args, None, "%s needs a value" % flag
+    return args[:i] + args[i + 2:], args[i + 1], None
+
+
+def parse_args(argv):
+    """argv (without the program name) -> (outdir, expect_model, port,
+    error). `error` is None, USAGE_ERROR, or a refusal to print. A
+    dash-prefixed argument is never taken as the output dir, and `--port`
+    without `--expect-model` is refused."""
+    args = list(argv)
+    args, expect_model, error = _take_value(args, "--expect-model")
+    if error is None:
+        args, port, error = _take_value(args, "--port")
+    if error is not None:
+        return None, None, None, error
+    if expect_model is not None:
+        known = pedal_common.known_model_names()
+        if expect_model.upper() not in {m.upper() for m in known}:
+            return None, None, None, (
+                "--expect-model %r is not a known model. Known: %s"
+                % (expect_model, ", ".join(known)))
+    if port is not None and expect_model is None:
+        return None, None, None, "--port needs --expect-model too"
+    if len(args) != 1 or args[0].startswith("-"):
+        return None, None, None, USAGE_ERROR
+    return Path(args[0]), expect_model, port, None
+
+
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--selftest":
         return selftest()
-    if len(sys.argv) != 2:
+    outdir, expect_model, port, error = parse_args(sys.argv[1:])
+    if error == USAGE_ERROR:
         print(__doc__)
         return 2
-    outdir = Path(sys.argv[1])
+    if error is not None:
+        print("REFUSED: " + error)
+        return 2
+
+    # Before any port opens. Without --port the connect takes the FIRST
+    # port with a Zoom name, so with two MS Plus pedals it could back up the
+    # wrong one: refused. With --port the pin decides which port, or
+    # refuses. Every which-pedal refusal exits 2, like the installer's.
+    try:
+        if port is None:
+            pedal_common.assert_single_pedal_port()
+        else:
+            try:
+                pedal_common.resolve_pedal_ports(port, expect_model)
+            except pedal_common.PortPinError as e:
+                sys.exit("REFUSED: %s\n  Nothing was opened." % e)
+    except SystemExit as e:
+        print(e.code, file=sys.stderr)
+        return 2
+
     files_dir = outdir / "files"
     files_dir.mkdir(parents=True, exist_ok=True)
 
     pedal = zoomzt2.zoomzt2()
-    if not pedal.connect():
-        sys.exit("FAIL: pedal not found on USB-MIDI.")
+    try:
+        # the only lines that open a port: connect_pedal opens the one MS
+        # Plus port (no --port) or exactly the pinned one
+        pedal_common.connect_pedal(pedal, port, expect_model)
+        if expect_model is not None:
+            # the first message sent: the identity request, on that port
+            info = pedal_common.assert_pedal_identity(
+                pedal, expect_model=expect_model, port=port)
+            print(f"pedal: {info['name']} (fw {info['version']})",
+                  flush=True)
+    except SystemExit as e:
+        print(e.code, file=sys.stderr)
+        return 2
     pedal.pcmode_on()
 
     usage = pedal.disk_usage()

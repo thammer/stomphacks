@@ -32,11 +32,17 @@ Do not automate past it.
   confirms autosave is actually off, then downloads the current patch and prints
   the effects it references so you can check it is stock-only. Autosave OFF is the
   invariant the whole anti-bricking model rests on (SAFETY.md), which is why this
-  tool will not proceed until the pedal confirms it.
+  tool will not proceed until the pedal confirms it. With more than one MS Plus
+  pedal connected it refuses before it opens any port.
 * `backup_pedal.py <output-dir>` - a full backup: every effect file, every patch
   memory slot, `FLST_SEQ.ZT2`. Run it before your first write to any pedal. It is
   resumable, so a run you had to kill just restarts and skips what it already
-  downloaded.
+  downloaded. It refuses before it opens any port when more than one MS Plus
+  pedal is connected, since it would back up whichever comes first;
+  `--expect-model MODEL` after the output dir also refuses any other model.
+  With other MS Plus pedals that have to stay connected, add
+  `--port "<exact port name>"` (only together with `--expect-model`) to back
+  up the pedal on that port; the refusal lists the port names it found.
 * `pedal_diy.py install|uninstall <FILE.ZD2>` - installs or uninstalls one of
   YOUR OWN DIY effects, and nothing else. It is fail-closed: it checks the
   effect's ID, name, filename and icon against a built-in catalog of every
@@ -53,7 +59,8 @@ Do not automate past it.
   invariants every stock effect satisfies: the constant 120 at header offset 4,
   a valid checksum, the MS Plus target bit, sections that tile the file
   exactly to the trailer, the constant-zero header bytes, a group byte that
-  matches the effect ID, and a printable name and version. An install also
+  is a category of the MS-50G+, MS-60B+, MS-70CDR+ or MS-80IR+ (the four
+  models in `../tools/model_groups.py`), and a printable name and version. An install also
   requires the companion icon to pass a structural check (the pedal parses
   the icon too). A file that fails any of them is refused before any
   pedal contact; uninstall is exempt, so a bad file can always be removed.
@@ -65,14 +72,20 @@ Do not automate past it.
   given first, changes that margin, never below 32 KB).
   Before a real install or uninstall it asks the pedal which model it is and
   refuses when more than one MS Plus pedal is connected or the device is not
-  a known model; `--expect-model MODEL` also refuses any other model. Then it
+  a known model; `--expect-model MODEL` also refuses any other model, and
+  `--port "<exact port name>"` together with it picks one pedal out of
+  several (install, uninstall and writetest; `rescue` takes no `--port`,
+  so connect only that pedal for it). Then it
   forces autosave OFF and requires the pedal's ACK. Before an upload it then
   checks the file's target bits against that model: `0x0200` must be set
   for an MS-80IR+, `0x0080` for the MS-50G+, MS-60B+ and MS-70CDR+, and a
   model it has no rule for is refused. It also checks the file's group
   number and group name against that model's categories.
   `--skip-model-check`, given first,
-  turns the target and group checks into warnings and nothing else; read
+  turns the target and group checks into warnings and nothing else (so a
+  file whose group is no category of the connected model then uploads with
+  a warning; one whose group byte differs from its id's top byte still needs
+  the group fix below); read
   [SAFETY.md](../SAFETY.md) "Installing on an untested model" before you use
   it. Before an uninstall it
   reads every saved patch and the current patch (reads only), lists the saved
@@ -127,8 +140,9 @@ Do not automate past it.
   build, and the verdict line says so - build the gain effect and re-run
   for the full suite.
 * `zoomzt2_check.py` - checks, offline, that your `zoom-zt2/` clone has the
-  two fixes these tools need (pull request 112 and
-  `patches/zoom-zt2-receive-sysex.patch`), and prints how to apply what is
+  three fixes these tools need (pull request 112,
+  `patches/zoom-zt2-receive-sysex.patch` and
+  `patches/zoom-zt2-group.patch`), and prints how to apply what is
   missing. Run it after cloning zoom-zt2 and after every `git pull` in it;
   it must end with `zoomzt2_check: PASS`.
 * `patches/zoom-zt2-receive-sysex.patch` - the second of those fixes: a
@@ -137,13 +151,21 @@ Do not automate past it.
   has no timeout: like every zoom-zt2 read, it waits if the pedal sends
   nothing). Apply it with
   `git -C zoom-zt2 apply --ignore-whitespace ../tools-pedal/patches/zoom-zt2-receive-sysex.patch`.
+* `patches/zoom-zt2-group.patch` - the third fix: an effect-list entry's
+  group is the section it sits in, not the top byte of its id, and a new
+  entry is filed by the effect file's header group byte. With it the tools
+  read and edit a list that holds an effect whose id's top byte differs
+  from its section, and install such a file; without it they refuse both
+  before anything is written. Apply it after the other two, with
+  `git -C zoom-zt2 apply --ignore-whitespace ../tools-pedal/patches/zoom-zt2-group.patch`.
 * `stock_catalog.py` - the generated stock-identity catalog `pedal_diy.py`
   checks against: ids, names, filenames and icon names for the whole MS Plus
   series. Catalog facts only, no effect content. Not something you run.
 * `pedal_common.py` - shared safety helpers for the pedal scripts, not something
   you run to do a task. It carries the two pre-flight guards: the which-pedal
   guard (the pedal's MIDI identity reply must name a known model, only one MS
-  Plus pedal may be connected, and an expected model must match), then the
+  Plus pedal may be connected unless `--port` names one, and an expected
+  model must match), then the
   autosave-off guard: send the autosave-off command, read the pedal's ACK, and
   fail closed unless the pedal itself confirms autosave is off. Run `python
   tools-pedal/pedal_common.py --selftest` to exercise their decision logic
@@ -157,4 +179,5 @@ Do not automate past it.
   a path you choose, and refuses to overwrite an existing file so a stale readback
   can never be mistaken for a fresh one. Strictly read-only. This is how you do
   the byte-for-byte readback compare after an install (SAFETY.md), and how you
-  confirm an uninstall: the file reads back absent.
+  confirm an uninstall: the file reads back absent. With more than one MS Plus
+  pedal connected it refuses (exit 2) before it opens any port.

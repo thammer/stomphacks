@@ -9,7 +9,8 @@ Does, in order:
      printable strings found in it so the effects in use can be reviewed.
 
 Fail-closed: every expected reply has a timeout; on timeout the script
-prints state and exits nonzero. It never retries.
+prints state and exits nonzero. It never retries. With more than one MS Plus
+pedal connected it refuses before it opens any port (it takes no --port).
 
 Usage:
   .venv/bin/python3 tools-pedal/safe_connect.py <output-dir>
@@ -28,6 +29,7 @@ sys.path.insert(0, str(ROOT / "zoom-zt2"))
 import binascii  # noqa: E402
 import mido  # noqa: E402
 import zoomzt2  # noqa: E402
+import pedal_common  # noqa: E402
 
 # Autosave OFF: F0 52 00 6E 64 20 00 64 0F <00=off/01=on> 00 00 00 00 F7
 # An earlier form (64 03 00 0A 0F ...) does NOT turn autosave off on the
@@ -88,6 +90,9 @@ def main():
         print(__doc__)
         return 2
     outdir = Path(sys.argv[1])
+    # Before any port opens: with two or more MS Plus pedals connected,
+    # pedal.connect() would take whichever comes first.
+    pedal_common.assert_single_pedal_port()
     outdir.mkdir(parents=True, exist_ok=True)
 
     pedal = zoomzt2.zoomzt2()

@@ -34,7 +34,10 @@ The guarantees this script enforces:
      = 120, valid checksum, a target @12 with bit 0x0080 or 0x0200
      set (see 7b), sections that tile
      the file exactly to the trailer, the constant-zero header bytes, a
-     group byte that matches the effect ID, and a printable name and
+     group byte that is a group of one of the four models in
+     tools/model_groups.py (MS-50G+, MS-60B+, MS-70CDR+, MS-80IR+; it need
+     not equal
+     the id's top byte, see 7c), and a printable name and
      version. An install additionally requires the companion icon to pass
      check_zic (the pedal parses the icon too). The file uploaded in both
      2026-07 pedal losses violated the first invariant; nothing out of
@@ -48,6 +51,14 @@ The guarantees this script enforces:
      leaves 7's target check out without a word, turns this check into a
      printed warning that names the flag, and changes nothing else
      (SAFETY.md, "Installing on an untested model").
+  7c. The file's group byte @95 and group name @111 must be a category of
+     the model the pedal says it is (same gate as 7b). The group byte may
+     differ from the id's top byte: the new effect-list entry goes into
+     the section of the GROUP byte. zoomzt2 files a new entry that way
+     only with the group patch (tools-pedal/patches/zoom-zt2-group.patch);
+     without it a file whose two bytes differ is refused before any pedal
+     contact (a dry run gives the same verdict), and in every case the computed list must hold the new
+     entry in the group byte's section.
   8. Fail-closed: any parse error, any check that does not clearly pass,
      any surprise, and it refuses without touching the pedal. If a transfer
      fails mid-way it either unwinds to a verified-safe state, or prints a
@@ -66,13 +77,20 @@ Usage (from the repo root):
     .venv/bin/python3 tools-pedal/pedal_diy.py --free-margin-kb 64 install <FILE.ZD2>
     .venv/bin/python3 tools-pedal/pedal_diy.py --skip-model-check install <FILE.ZD2>
     .venv/bin/python3 tools-pedal/pedal_diy.py install <FILE.ZD2> --expect-model MS-70CDR+
+    .venv/bin/python3 tools-pedal/pedal_diy.py install <FILE.ZD2> --port "<exact port name>" --expect-model MS-70CDR+
   Windows (Git Bash): .venv/Scripts/python.exe tools-pedal/pedal_diy.py ...
 
 Before an install, uninstall or writetest the tool asks the pedal which model
 it is (its MIDI identity reply) and refuses when more than one MS Plus pedal
 is connected, or when the device is not a known model. `--expect-model MODEL`
 also refuses unless the pedal is that model: use it whenever you own more than
-one, so a command meant for one pedal cannot land on another. `rescue` cannot
+one, so a command meant for one pedal cannot land on another. With more than
+one MS Plus pedal connected, `--port "<exact name>"` (install, uninstall and
+writetest) opens exactly that MIDI port instead (the names are those
+mido.get_input_names() prints); it is refused without `--expect-model`, and
+when the name is not listed exactly once as an MS Plus input and output,
+before any port opens. The model is then checked on that port before
+anything else is sent. `rescue` takes no --port. `rescue` cannot
 ask a wedged pedal for its identity, so it always refuses when more than one
 MS Plus pedal is connected, and checks the model only when you name one with
 `--expect-model`.
@@ -86,8 +104,10 @@ before any pedal contact. The override is printed and logged
 
 `--skip-model-check` (the very first argument; install and writetest only)
 is for installing on a model this tool has not been used on, at your own
-risk. It turns the checks on the file's target @12 (7 and 7b) into
-warnings; every other check stays on. Read SAFETY.md, "Installing on an
+risk. It turns the checks of the file's target @12 and of its group
+against the connected model (7, 7b, 7c) into warnings; every other check
+stays on, including the envelope's check that the group belongs to one of
+the four known models. Read SAFETY.md, "Installing on an
 untested model", first. The override is printed and logged
 (SKIP-MODEL-CHECK). Anywhere but first, it is refused.
 
@@ -139,8 +159,11 @@ LOGFILE = os.path.join(REPO_ROOT, "tools-pedal", "pedal_diy.log")
 # parsed and floor-checked before anything else. The floor lives in
 # file_session.UPLOAD_MARGIN_FLOOR and is checked before any pedal contact.
 FREE_MARGIN_FLAG = "--free-margin-kb"
-# --skip-model-check: turns the checks on the file's target @12 into
-# warnings (guarantees 7 and 7b), for a developer installing on a model
+# The options that pick and check the pedal (a script driving this tool may
+# read this line to know the tool takes them).
+PIN_OPTIONS = ("--port", "--expect-model")
+# --skip-model-check: turns the checks of the file's target @12 and of its
+# group against the connected model into warnings (guarantees 7, 7b, 7c), for a developer installing on a model
 # this tool has not been used on. A LEADING flag (the very first argument),
 # refused anywhere else; every other check stays on.
 SKIP_MODEL_CHECK_FLAG = "--skip-model-check"
@@ -303,8 +326,10 @@ def check_envelope(data, check_target=True):
     """Container-envelope lint for a file about to be UPLOADED. Returns a
     list of violations; empty means clean.
 
-    Every stock ZD2 across five pedal models satisfies these invariants,
-    and so does every build this project's tools produce. The container
+    Every stock ZD2 across five pedal models satisfies the container
+    invariants; the group check knows the groups of four of them
+    (tools/model_groups.py), so a stock file of another model can fail it.
+    Every build this project's tools produce passes them all. The container
     that preceded both 2026-07 pedal losses violated the first one: its
     header word at offset 4 carried a stale build size where every stock
     file carries the constant 120. Whether that byte caused the losses is
@@ -340,12 +365,25 @@ def check_envelope(data, check_target=True):
         errs.append("bytes @93..94 are not zero")
     if data[125:128] != b"\x00\x00\x00":
         errs.append("bytes @125..127 are not zero")
-    eid = struct.unpack_from("<I", data, ID_OFF)[0]
-    if data[95] != (eid >> 24) & 0xFF:
-        errs.append("group byte @95 (%d, the browser group) does not match "
-                    "the id's top byte (0x%08x); these tools keep the two "
-                    "equal, so the effect-list entry lands in the right "
-                    "group section" % (data[95], eid))
+    # The group byte @95 need not equal the id's top byte: the group is the
+    # browser category on the target model, the id is the effect's own.
+    # Refused here, before the pedal is known: a group byte that is a group
+    # of NO model in the table (a malformed header). Whether THIS pedal's
+    # model has it is check_group_for_model()'s question, asked by
+    # target_gate(). Fails closed when the table cannot be loaded.
+    try:
+        import model_groups
+        known = set(g for table in model_groups.MODEL_GROUP_NAMES.values()
+                    for g in table)
+    except Exception as e:
+        known = None
+        errs.append("the group table (tools/model_groups.py) could not be "
+                    "loaded: %s" % e)
+    if known is not None and data[GROUP_OFF] not in known:
+        errs.append("group byte @95 (%d) is a group of no MS Plus model "
+                    "this installer knows (%s)"
+                    % (data[GROUP_OFF],
+                       ", ".join(str(g) for g in sorted(known))))
     nm = data[NAME_OFF:NAME_OFF + NAME_LEN]
     if nm[0] == 0 or not all(0x20 <= b < 0x7F
                              for b in nm.split(b"\x00", 1)[0]):
@@ -419,6 +457,29 @@ def require_clean_envelope(path, skip_model_check=False):
             hint = " " + _skip_hint()
         die("container envelope out of invariant, refusing to upload %s: %s.%s"
             % (os.path.basename(path), "; ".join(errs), hint), EXIT_REFUSED)
+
+
+def require_group_patch_if_needed(path, eid):
+    """Die (fail-closed) when the file's header group byte differs from its
+    id's top byte and this zoom-zt2 clone does not have the group patch:
+    the clone would file the new effect-list entry by the id's top byte, in
+    the wrong section. Returns the header group byte. Called by main()
+    before any pedal contact (so a dry run gives the same verdict) and again
+    where the new list is computed."""
+    import flst_check
+    with open(path, "rb") as f:
+        hdr_group = f.read(GROUP_OFF + 1)[GROUP_OFF]
+    if (hdr_group != (eid >> 24) & 0xFF
+            and not flst_check.grammar_has_group_patch()):
+        die("%s has group byte %d and id 0x%08x (top byte %d): this "
+            "zoom-zt2 clone files a new effect-list entry by the id's "
+            "top byte, which would put it in the wrong section. Apply "
+            "tools-pedal/patches/zoom-zt2-group.patch (see "
+            "tools-pedal/README.md) and run tools-pedal/zoomzt2_check.py "
+            "first - refusing to write"
+            % (os.path.basename(path), hdr_group, eid, (eid >> 24) & 0xFF),
+            EXIT_REFUSED)
+    return hdr_group
 
 
 def require_clean_zic(zic_path):
@@ -816,14 +877,18 @@ def check_patches(transport, eid, name):
 
 # --------------------------------------------------------------- the transfer
 
-def _connect():
+def _connect(port=None, expect_model=None):
     """Open ONE connection this process owns end to end. Returns the zoomzt2
-    pedal object (for its port pair and grammar helpers)."""
+    pedal object (for its port pair and grammar helpers). Without `port`
+    (--port) more than one MS Plus port is refused before anything opens and
+    the one port is opened; with it, exactly the pinned port is opened, or
+    the pin refuses (pedal_common.connect_pedal). Refusals exit 2."""
     import zoomzt2
+    import pedal_common
     pedal = zoomzt2.zoomzt2()
-    if not pedal.connect():
-        die("no pedal found (no MIDI port matching the MS Plus series); "
-            "connect the pedal and retry")
+    with _guard_refusals():
+        # the only line that opens a port
+        pedal_common.connect_pedal(pedal, port, expect_model)
     return pedal
 
 
@@ -843,7 +908,7 @@ def _guard_refusals():
 
 
 def _autosave_off(pedal, expect_model=None, patch_scan=None,
-                  model_check=None):
+                  model_check=None, port=None):
     """Identify the pedal, then force autosave OFF and require the pedal's ACK
     (both fail-closed). A binary install itself never writes a patch, but the
     audition that follows can if autosave silently saves it; enforcing it here
@@ -853,7 +918,9 @@ def _autosave_off(pedal, expect_model=None, patch_scan=None,
     The identity check inside assert_autosave_off also refuses when more than
     one MS Plus pedal is connected: every message is addressed to the family
     byte 0x6E with no model byte, so with two pedals an install aimed at one
-    can land on the other. `expect_model` (--expect-model) pins the model.
+    can land on the other. `expect_model` (--expect-model) pins the model;
+    with `port` (--port) the check runs on that pinned port instead, and the
+    identity request is the first message sent on it.
 
     `patch_scan` (uninstall only) runs while editor mode is still on, before
     PC mode: the patch reads are made in the same state as the autosave
@@ -866,7 +933,8 @@ def _autosave_off(pedal, expect_model=None, patch_scan=None,
     # EXPECTED) model AND ACKs autosave = 0
     with _guard_refusals():
         info = pedal_common.assert_autosave_off(pedal,
-                                                expect_model=expect_model)
+                                                expect_model=expect_model,
+                                                port=port)
     print("pedal_diy: autosave OFF, confirmed by the pedal's own ACK")
     try:
         if model_check is not None:
@@ -943,9 +1011,23 @@ def _compute_flst(pedal, sess, op, path, eid, name):
     # the file - preserve the native size instead, never truncate.
     canon = bytes(flst_old[:flst_check.FLST_SIZE])
     if op == "install":
+        # The new entry goes into the section of the file's HEADER group
+        # byte, whatever the id's top byte. zoomzt2's own list grammar files
+        # by the id's top byte; only with the group patch
+        # (tools-pedal/patches/zoom-zt2-group.patch) does it file by the
+        # header. So a file whose two bytes differ is refused on an
+        # unpatched clone, and in every case the computed list must hold
+        # the new entry in the header's section.
+        hdr_group = require_group_patch_if_needed(path, eid)
         flst_new = flst_check.pad_to_native(
             pedal.add_effect_from_filename(canon, path), len(flst_old))
         good, problems = flst_check.expect_single_add(flst_old, flst_new, base)
+        if good:
+            added, _removed = flst_check.diff_entries(flst_old, flst_new)
+            if added[0][0] != hdr_group:
+                good, problems = False, [
+                    "the new entry sits in section %d, the file's group "
+                    "byte is %d" % (added[0][0], hdr_group)]
     else:
         flst_new = flst_check.pad_to_native(
             zoomzt2.zoomzt2().remove_effect(canon, base), len(flst_old))
@@ -1055,15 +1137,15 @@ def _session_log(line):
 
 
 def _run_transfer(op, path, eid, name, margin=None, expect_model=None,
-                  skip_model_check=False):
+                  skip_model_check=False, port=None):
     """The single-connection transfer. Returns an exit code. `margin` is
     the free-space override in bytes (None = the default), floor-checked
-    by main() and again by the engine. `expect_model` is --expect-model.
-    `skip_model_check` is --skip-model-check: the target checks warn
-    instead of refusing."""
+    by main() and again by the engine. `expect_model` is --expect-model,
+    `port` is --port. `skip_model_check` is --skip-model-check: the target
+    checks warn instead of refusing."""
     import file_session as fs
 
-    pedal = _connect()
+    pedal = _connect(port, expect_model)
     transport = fs.MidoTransport(pedal.inport, pedal.outport)
     sess = fs.FileSession(transport, log=_session_log)
     scan = None
@@ -1077,7 +1159,8 @@ def _run_transfer(op, path, eid, name, margin=None, expect_model=None,
     gate = (target_gate(path, skip=skip_model_check)
             if op != "uninstall" else None)
     try:
-        _autosave_off(pedal, expect_model, patch_scan=scan, model_check=gate)
+        _autosave_off(pedal, expect_model, patch_scan=scan, model_check=gate,
+                      port=port)
         sess.pcmode_on()
         if op == "writetest":
             return _writetest(sess, path, eid, name, margin=margin,
@@ -1435,6 +1518,25 @@ def main(argv):
         if expect_model.upper() not in {k.upper() for k in known}:
             die("--expect-model %r is not a known model. Known: %s"
                 % (expect_model, ", ".join(known)), EXIT_REFUSED)
+    # --port "<exact name>": open exactly that MIDI port (for a computer
+    # with more than one MS Plus pedal). Only with --expect-model, which is
+    # then checked on that port; refused here, before any pedal contact,
+    # when either is missing, given twice or empty. Whether the name is
+    # listed is decided by pedal_common.connect_pedal before anything opens.
+    port = None
+    if rest.count("--port") > 1 or rest.count("--expect-model") > 1:
+        die("--port and --expect-model may each be given once",
+            EXIT_REFUSED)
+    if "--port" in rest:
+        i = rest.index("--port")
+        if i + 1 >= len(rest) or not rest[i + 1] \
+                or rest[i + 1].startswith("-"):
+            die("--port needs the exact port name, in quotes",
+                EXIT_REFUSED)
+        port = rest[i + 1]
+        if expect_model is None:
+            die("--port needs --expect-model too; nothing was sent to the "
+                "pedal", EXIT_REFUSED)
 
     allow, eid, name, reasons = classify(path)
 
@@ -1475,6 +1577,7 @@ def main(argv):
         require_load_limit(path, op, eid, name, announce=True)
     if op == "install":
         require_clean_zic(os.path.splitext(path)[0] + ".ZIC")
+        require_group_patch_if_needed(path, eid)
     if margin is not None:
         # the override is a deliberate act: say it and log it
         print("pedal_diy: free-space margin OVERRIDDEN to %d KB (default %d "
@@ -1482,7 +1585,7 @@ def main(argv):
         log(op, path, eid, name, "FREE-MARGIN-OVERRIDE %d KB" % margin_kb)
     if skip_model_check:
         # the override is a deliberate act: say it and log it
-        print("pedal_diy: %s given - the target checks only warn; every "
+        print("pedal_diy: %s given - the target and group checks only warn; every "
               "other check stays on (%s)" % (SKIP_MODEL_CHECK_FLAG,
                                              SKIP_MODEL_CHECK_DOC))
         log(op, path, eid, name, "SKIP-MODEL-CHECK")
@@ -1514,7 +1617,7 @@ def main(argv):
 
     return _run_transfer(op, path, eid, name, margin=margin,
                          expect_model=expect_model,
-                         skip_model_check=skip_model_check)
+                         skip_model_check=skip_model_check, port=port)
 
 
 if __name__ == "__main__":

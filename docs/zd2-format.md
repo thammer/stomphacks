@@ -35,7 +35,9 @@ Header fields, in order, with their offsets (checked on the stock
 * `id` at `0x60` to `0x63` (uint32le, so its top byte is at `0x63`), see
   [effect-ids.md](effect-ids.md). In every stock file the id's top byte
   equals the group byte at `0x5F`. That is a convention, not something the
-  pedal checks, but keep the two equal: the tools here do
+  pedal checks. The build tool keeps the two equal unless the manifest asks
+  otherwise ("One effect on several models" in
+  [effect-ids.md](effect-ids.md))
 * `name` at `0x64` (padded CString, 11 bytes)
 * `groupname` at `0x6F` (padded CString, 11 bytes)
 * 3 bytes at `0x7A` (offset 122), one value per kind of effect in the
@@ -106,8 +108,10 @@ for you from the manifest's `display` string).
   effect list; installing an effect requires adding it there. The list is
   split into group sections, and an effect's entry belongs in the section
   of its group byte at `0x5F`. zoom-zt2's list code files an entry by the
-  id's top byte instead, so the installer here refuses a file whose two
-  bytes differ.
+  id's top byte instead, unless the clone has the group fix
+  (`tools-pedal/patches/zoom-zt2-group.patch`). With the fix the installer
+  here files a new entry by the `0x5F` byte; without it, it refuses a file
+  whose two bytes differ.
 
 ## The DATA blob
 
@@ -130,7 +134,7 @@ proceed on a byte-exact result.
 
 * The 73 unknown header bytes and the 16-byte trailer: semantics
   undecoded (the build pipeline ships the undecoded fields zeroed, which
-  is hardware-proven to load and run; see the release-checklist caveat
+  is hardware-proven to load and run; see "Before you release an effect"
   in [ip-and-licensing.md](ip-and-licensing.md)).
 * The `target` bitfield: this release builds `0x0090` for the MS-50G+ and
   MS-70CDR+, `0x00a0` for the MS-60B+ and `0x0290` for the MS-80IR+ (see

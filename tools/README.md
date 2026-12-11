@@ -54,7 +54,11 @@ is the safe side of that line. Keep every script in it there: local files only.
   parse-and-repack path is lossless before you trust it with a real effect.
 * `flst_check.py`: validates a pedal effect list (`FLST_SEQ.ZT2`) offline - it
   must be 8502 bytes, or longer with only zero bytes past 8502, parse with the effect-list grammar, round-trip
-  byte-for-byte, and have every entry's id agree with its group. `FLST_SEQ.ZT2`
+  byte-for-byte, and list no file name more than once. An entry whose id's
+  top byte differs from its section is allowed and gets a note; reading such
+  a list needs the group fix in the zoom-zt2 clone
+  (`tools-pedal/patches/zoom-zt2-group.patch`), and without it the check
+  fails and says so. `FLST_SEQ.ZT2`
   is the file the pedal reads FIRST at boot, so a bad one can stop it booting
   (SAFETY.md "An invalid ZD2 file can brick your pedal too"); this is how the effect
   list an install is about to write is checked on the PC, before any byte
