@@ -90,6 +90,18 @@ echo "== assemble =="
 # asm6x ignores --output_file and always writes <basename>.obj next to source.
 ( cd "$WORKDIR" && "$TI/asm6x" --silicon_version=6740 --abi=eabi "$NAME.asm" )
 
+# The extra object as an array, so a path with spaces in it (a Windows user
+# folder like "C:/Users/me/My Stuff/...") stays one argument. zd2_make_effect.py
+# passes one object; several are still accepted space-separated, as before.
+EXTRA=()
+if [ -n "$EXTRA_OBJS" ]; then
+    if [ -f "$EXTRA_OBJS" ]; then
+        EXTRA=("$EXTRA_OBJS")
+    else
+        read -r -a EXTRA <<< "$EXTRA_OBJS"
+    fi
+fi
+
 echo "== link (dynamic shared object) =="
 "$TI/lnk6x" \
     --dynamic=lib \
@@ -101,7 +113,7 @@ echo "== link (dynamic shared object) =="
     --retain=__pop_rts --retain=__push_rts --retain=__call_stub \
     --retain="$ENTRY" \
     --output_file="$WORKDIR/$NAME.out" \
-    "$CMD" "$WORKDIR/$NAME.obj" $EXTRA_OBJS
+    "$CMD" "$WORKDIR/$NAME.obj" ${EXTRA[@]+"${EXTRA[@]}"}
 
 # decode_effect.py's --donor flag names the ELF that donates the new DATA
 # blob; the positional argument is the container it is packed into.
