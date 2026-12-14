@@ -22,9 +22,11 @@ names, so that effects from different people can live on the same pedal, and it
 fixed a bug that reset the first knob of an effect after the tuner was used.
 The fourth fixed a build that failed when the project sits deep in a folder
 tree. The fifth added the MS-80IR+ and the MS-60B+ as build targets, and
-more checks in the installer before it writes anything to a pedal. This
-release lets the tools handle an effect whose group byte differs from the
-top byte of its id.
+more checks in the installer before it writes anything to a pedal. The sixth
+let the tools handle an effect whose group byte differs from the top byte of
+its id. This release documents the instance[3] buffer, the large memory
+block every effect gets for delay lines, reverbs and other large data, with
+the rules that keep it from crashing the pedal.
 
 The effect is `effects/gain/`: a level trim with a single knob (80 on the knob is
 unity gain, 100 is +3.5 dB, on the same curve as a stock Zoom VOL knob). It is
@@ -56,6 +58,21 @@ the split/swap/merge family). The container format facts behind the build
 live in [docs/zd2-format.md](docs/zd2-format.md).
 
 New in this release:
+
+* **The instance[3] buffer.** "The instance[3] buffer" in
+  [docs/zd2-abi.md](docs/zd2-abi.md): how an effect finds its large memory
+  block, how big it is, and six rules for using it. The pedal does not clear this memory
+  between effects, so what one effect leaves there reaches the next one.
+* **Bigger kernels.** An effect built with `"kernel_section": "text"` may
+  have 24 KB of code, up from 16 KB. See the `kernel_section` row in
+  [docs/building-effects.md](docs/building-effects.md).
+* **Paths with spaces.** `tools/build_zd2_from_asm.sh` now builds when the
+  project sits in a folder whose path has spaces. Fixed by Dane
+  (daneguitarist) in pull request #9.
+* **[CONTRIBUTING.md](CONTRIBUTING.md)**: how pull requests are reviewed,
+  AI-assisted ones included.
+
+New in the sixth release:
 
 * **Group byte and id can differ.** On an MS-70CDR+ the header byte at
   `0x5F` sets an effect's browser group; the id's top byte matches it by
@@ -311,6 +328,8 @@ The commands, in order, one at a time, checking each result before the next:
   that collide with nobody.
 * [docs/ip-and-licensing.md](docs/ip-and-licensing.md) - what this repo will
   never contain, and what you can and cannot share.
+* [CONTRIBUTING.md](CONTRIBUTING.md) - how pull requests are reviewed, AI-assisted
+  ones included.
 
 ## What this repo will never contain
 

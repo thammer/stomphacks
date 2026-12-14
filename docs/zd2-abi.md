@@ -11,8 +11,8 @@ and why of that is in [docs/ip-and-licensing.md](ip-and-licensing.md). Facts
 confirmed on hardware say so below; so do the ones that are not.
 
 This doc covers what you need for a simple effect that processes the audio it is
-handed: a gain, a filter, a waveshaper. The audio buses between effects, the
-delay-line memory, and the full host service table are not covered here. If
+handed: a gain, a filter, a waveshaper. The audio buses between effects and
+the full host service table are not covered here. If
 you just want to build the worked example and hear it run, start at
 [../README.md](../README.md); this page is the reference underneath it.
 
@@ -105,13 +105,118 @@ pointers:
 | instance[0] | The host's parameter object (the thing get_param reads) |
 | instance[1] | The live coefficient table (float32) |
 | instance[2] | Your per-instance state, state_bytes of it, zeroed at init |
-
-A fourth slot points at delay-line memory; it has rules of its own and this
-page does not cover them. Leave it alone.
+| instance[3] | A pointer to the descriptor of the instance[3] buffer (below) |
 
 No stock blob declares how big the state area is. The observed safe floor is 192
 bytes: one stock effect zeroes 644, so the real grant is probably larger, but
 192 is what is proven. Keep all your mutable per-instance state in instance[2].
+
+## The instance[3] buffer
+
+Anything bigger than the state area, such as a delay line or a reverb's
+buffers, goes in the instance[3] buffer (a large memory block, sometimes
+called the delay memory, though reverbs and other effects use it too). Every
+effect gets one, whether it uses it or not, and instance[3] points to a
+three-word descriptor:
+
+| Word | What it is |
+|---|---|
+| [0] | The start address of the block |
+| [1] | The end address (start plus size) |
+| [2] | The size in bytes |
+
+The size is 705,600 bytes: 4 seconds of mono float32 at 44.1 kHz. That is
+measured to the byte on the MS-70CDR+ and the MS-50G+: a test effect that only
+makes sound when the block is at least a given size passes at 705,600 and fails
+at 705,616. It reads the same alone and as the sixth effect behind five stock
+delays, all on, so the block does not shrink in a full chain. It has not been
+measured on the MS-60B+, MS-80IR+ or MS-200D+.
+
+Two instances of one effect in the same chain get separate blocks. On the
+MS-50G+, two instances of a test delay, one of them writing while bypassed,
+left each other's echoes untouched.
+
+The memory is not cleared for you. The stock delay, chorus and reverb code
+read for this never clears it, in init or anywhere else, and what one effect
+leaves in the memory is still there when a later instance gets it.
+
+### The rules
+
+These are the rules that keep my delays and reverbs stable. Each one is there
+because something went wrong on a pedal without it.
+
+1. **Read the descriptor in the audio function, never in init.** None of the
+   stock effects read for this touches it in init, so nothing shows that it
+   is valid there.
+2. **Check it before use, every block.** Not null, 4-byte aligned, end minus
+   start equal to size, and the size at least what the effect needs. If any
+   check fails, write silence and return, as for the init guard in
+   [The hazard this creates](#the-hazard-this-creates).
+3. **Stay between the start and end addresses.** The write position wraps back
+   to the start when it reaches the end, and every read tap is clamped and
+   wrapped so it never reads past either edge. That includes modulated and
+   interpolated taps, and the second sample an interpolation reads. Nothing on
+   the DSP stops a stray write: the memory past the block belongs to something
+   else, and a write to the wrong place has frozen my pedal before.
+4. **Clear it in slices, with the effect silent.** After init, write silence
+   and clear at most 1024 words (4 KB) per audio block, and start processing
+   only when the clear is done. The whole 705,600 bytes takes 173 blocks,
+   about 63 ms at 16 samples per block; clear only the part the effect uses.
+   Init runs every time the effect browser previews the effect, so this runs
+   on every preview. Clearing more per block while also processing audio did
+   not work: in a chain with heavy neighbours, the bursts of noise while
+   scrolling through effects stayed. 1024 words per block, with nothing else
+   done in that block, ended them, and the silence at the start has not been
+   audible in my effects.
+5. **Clamp every value written and read back.**
+   `if (!(x > -8.0f && x < 8.0f)) x = 0.0f;`, the same clamp as on the output.
+   Clamp the input before it goes into the memory, so a bad value from an
+   effect earlier in the chain does not stay there, and clamp every value
+   read back, so garbage or NaN in the memory never reaches filter state or
+   the bus.
+6. **Leave only sane floats behind.** Store one float per sample, never
+   integers, and no counters that grow without bound or negative positions
+   in the block. A small negative 32-bit integer reads as NaN when it is taken as a
+   float, and other integer data fails the same way:
+   * Two 16-bit samples packed in one word read as NaN or infinity whenever
+     the upper sample is a small negative number (-1 to -128), and quiet
+     playing writes a lot of those. Scaling or offsetting the 16-bit values
+     does not help, since some words still read as huge floats.
+   * A random-number seed can hold any bit pattern, NaN included.
+   * `0xFFFFFFFF` as a "none" marker is a NaN. A value the effect never uses
+     otherwise, such as 255 where real values stop at 126, works instead.
+
+   The block holds 4 seconds of mono float samples, so one float per sample
+   costs no delay time up to that length. An effect of mine with integer
+   delay lines crashed the pedal's audio during effect browsing every time;
+   the same effect with float delay lines did not.
+
+### A sketch
+
+Rules 2 and 4 in C. This exact code has not been built or run on a pedal; the
+pattern comes from released reverbs of mine. `RING_WORDS` is the
+number of 4-byte words the effect uses, and `st` is the effect's own state in
+instance[2], so init's zeroing restarts the clear.
+
+```c
+const uint32_t *d = (const uint32_t *)instance[3];
+if (d == 0 || ((uintptr_t)d & 3u) != 0 || (d[0] & 3u) != 0 ||
+    d[1] - d[0] != d[2] || d[2] < RING_WORDS * 4u) {
+    /* write silence to the bus, as for a failed init guard */
+    return;
+}
+float *ring = (float *)d[0];
+if (st->clear_pos < RING_WORDS) {
+    uint32_t n = RING_WORDS - st->clear_pos;
+    if (n > 1024u) n = 1024u;
+    for (uint32_t k = 0; k < n; k++)
+        ring[st->clear_pos + k] = 0.0f;
+    st->clear_pos += n;
+    /* write silence to the bus */
+    return;
+}
+/* normal processing: wrapped writes, clamped and wrapped reads */
+```
 
 ## Coefficients
 
@@ -229,9 +334,10 @@ install and audition it with the safe wrapper described in
 ## Needs investigating
 
 * Three fields that most stock effects write into the entry struct. Their meaning
-  is unknown. They are proven NOT to size the delay memory, and they are not a
+  is unknown. They are proven NOT to size the instance[3] buffer, and they are not a
   function of the table sizes.
 * The real size of the state grant above the proven 192-byte floor.
+* The size of the instance[3] buffer on the MS-60B+, MS-80IR+ and MS-200D+.
 * Writable data sections (.fardata, .far) are accepted by the loader, but the
   per-instance semantics are unknown; two chain instances of one effect might
   share them. Until that is settled, keep mutable state in instance[2].

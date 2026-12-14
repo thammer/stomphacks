@@ -1740,8 +1740,10 @@ def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
                 and not l.strip().endswith(":"))
         text_cap += 4 * n + 256
     if m["kernel_section"] == "text":
-        text_cap += 16384                     # big-kernel budget (<< the 72 KB
-                                              # stock max, keeps .text < 0x7800)
+        text_cap += 24576                     # big-kernel budget: .audio stays
+                                              # at 0x7800 (30,720 B), so .text
+                                              # stays below it even with the
+                                              # 10 params the build takes
     assert text["sh_addr"] == 0 and text["sh_size"] <= text_cap, \
         f".text at {text['sh_addr']:#x}, {text['sh_size']} B (cap {text_cap})"
     report.append(f"sections: {sorted(alloc)}; .text {text['sh_size']} B")
