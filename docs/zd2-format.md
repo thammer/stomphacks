@@ -23,10 +23,13 @@ Header fields, in order, with their offsets (checked on the stock
 * `"ZDLF"` magic (4 bytes)
 * `length` (uint32le)
 * `checksum` (uint32le, CRC32, see below)
-* `target` (uint32le bitfield): which pedal models may load the effect.
-  Named bits are in zoomzt2.py's `targets` BitStruct (e.g. `ms-50g+` =
-  0x0080).
-* 73 unknown bytes
+* `target` at `0x0C` (uint32le bitfield): selects which pedal models can load
+  the effect. Named bits are in `zoomzt2.py`'s `targets` BitStruct (for
+  example, `ms-50g+` = `0x0080`). All 149 stock MS-70CDR+ files set bit
+  `0x0080` (`145` use `0x0090`; `4` use `0x0080`).
+* 73-byte block at `0x10..0x58`: four flag-and-slot entries and a 1-byte
+  trailing field (see below). Zeroing all 73 bytes loads and runs on MS-70CDR+
+  firmware `1.20`.
 * `version` at `0x59` (4 ascii chars, e.g. "1.00"), then two zero bytes
 * `group` at `0x5F` (1 byte): the group the effect shows up under in the
   pedal's browser. This byte, just before the id, is the one the pedal
@@ -54,7 +57,39 @@ Sections, in order (confirmed by hex inspection of stock effects):
 | `INFO` | 16-byte payload + a trailing float32le `dspload`, see below |
 | `DATA` | The DSP code blob, a TI C6000 ELF file (optional; a few effects have none) |
 | `INF2`, `CCOE`, `PRMJ`, `PRME` | Optional. `PRME`/`PRMJ` = English/Japanese parameter definitions; the payload is JSON text (`{"Parameters":[...]}`), although upstream tooling historically calls it "xml" |
-| (trailer) | 16 unknown bytes |
+| (trailer) | 16 bytes of random padding (not covered by CRC32), see below |
+
+### The 73-byte block (`0x10..0x58`)
+
+In the 149 stock MS-70CDR+ files, the 73 bytes between `target` and `version`
+have this fixed layout:
+
+| Offset | Size | Contents |
+|---|---|---|
+| `0x10..0x17` | 8 bytes | Four `uint16le` flags (`0` or `1`), one for each 16-byte slot below |
+| `0x18..0x57` | 64 bytes | Four 16-byte slots: `0x80` followed by 15 zero bytes when its flag is `1`; all zeros when `0` |
+| `0x58` | 1 byte | `1` on 139 effects, `2` on 10 graphic-EQ and dual effects (such as `DUADLY_C` and `GT_GEQ1U`) |
+
+Across the 149 MS-70CDR+ files, slot 0 is set on `149/149`, slot 1 on `56/149`,
+slot 2 on `105/149`, and slot 3 on `0/149`. Their purpose is unknown (they do
+not map 1-to-1 to MS Plus pedal models or browser groups). The MS-70CDR+
+(firmware `1.20`) loads and runs effects with all 73 bytes set to zero.
+
+### The 16-byte trailer
+
+The final 16 bytes of a `.ZD2` file are outside the CRC32 range. They are
+random padding, not a hash or signature.
+
+In all `149/149` stock MS-70CDR+ files, the trailer matches a 16-byte-aligned
+slice of unseeded MSVC `rand() & 0xFF` (for example, offsets `0`, `16`, `80`,
+`192`, and `320`):
+
+```
+state = (state * 214013 + 2531011) & 0xFFFFFFFF   # starts at state = 1
+byte  = (state >> 16) & 0xFF
+```
+
+Cleanroom builds write 16 zero bytes here.
 
 ### The INFO section
 
@@ -132,10 +167,10 @@ proceed on a byte-exact result.
 
 ## Needs investigating
 
-* The 73 unknown header bytes and the 16-byte trailer: semantics
-  undecoded (the build pipeline ships the undecoded fields zeroed, which
-  is hardware-proven to load and run; see "Before you release an effect"
-  in [ip-and-licensing.md](ip-and-licensing.md)).
+* What the four slots in the 73-byte block (`0x10..0x57`) and the byte at
+  `0x58` mean, and whether the desktop Guitar Lab app checks them or the 3
+  category bytes (`0x7A..0x7C`). The MS-70CDR+ loads and runs effects with
+  both fields set to zero.
 * The `target` bitfield: this release builds `0x0090` for the MS-50G+ and
   MS-70CDR+, `0x00a0` for the MS-60B+ and `0x0290` for the MS-80IR+ (see
   "Building for a pedal model" in
