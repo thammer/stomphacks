@@ -324,6 +324,10 @@ The commands, in order, one at a time, checking each result before the next:
   walkthrough: the manifest, the kernel rules, what build/REPORT.md proves.
 * [docs/zd2-abi.md](docs/zd2-abi.md) - how effect code talks to the pedal
   firmware: the entry points, the coefficient and state layout, the audio bus.
+* [docs/rtos-execution-model.md](docs/rtos-execution-model.md) - the single-chip
+  TI SYS/BIOS execution tiers, end-to-end ZD2 effect lifecycle (install → boot →
+  runtime → unload), timer-callback threading, and UI/LCD isolation (MS-70CDR+
+  1.20).
 * [docs/effect-ids.md](docs/effect-ids.md) - picking an effect ID and filename
   that collide with nobody.
 * [docs/ip-and-licensing.md](docs/ip-and-licensing.md) - what this repo will
