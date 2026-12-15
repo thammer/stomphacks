@@ -324,6 +324,8 @@ The commands, in order, one at a time, checking each result before the next:
   walkthrough: the manifest, the kernel rules, what build/REPORT.md proves.
 * [docs/zd2-abi.md](docs/zd2-abi.md) - how effect code talks to the pedal
   firmware: the entry points, the coefficient and state layout, the audio bus.
+* [docs/host-services-examples.md](docs/host-services-examples.md) - fail-closed
+  C specifications and usage examples for the `ctx` host service table.
 * [docs/effect-ids.md](docs/effect-ids.md) - picking an effect ID and filename
   that collide with nobody.
 * [docs/ip-and-licensing.md](docs/ip-and-licensing.md) - what this repo will
