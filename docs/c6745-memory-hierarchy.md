@@ -65,7 +65,7 @@ When `Fx_*` loads a sample (`LDW`), the hardware checks **L1D → L2 → EMIFB/S
 | Memory Tier | Size and Layout | Line Size | Approx. Latency | Typical Contents |
 |---|---|---|---|---|
 | **Registers** | 64 × 32-bit (`A0..A31`, `B0..B31`) | 4 B / 8 B | **1 cycle** (up to 2 loads/cycle) | Unpacked `instance[2]` state (`st_*`), block constants (`k_*`), active samples. |
-| **L1D Cache** | 32 KB, 2-way | **64 B** (16 floats) | **1 cycle** (4 delay slots hidden by `SPLOOP`) | `ctx[1]` bus (`128` B), `instance[1]` (`840` B, `STATIC-ONLY`), `instance[2]` (`672` B, `STATIC-ONLY`), stack (`B15`), active delay taps. |
+| **L1D Cache** | 32 KB, 2-way | **64 B** (16 floats) | **1 cycle** (4 delay slots hidden by `SPLOOP`) | `ctx[1]` bus (`128` B), `instance[1]` (`840` B, `STATIC-ONLY`), `instance[2]` (`672` B `STATIC-ONLY`; `644` B usable `VERIFIED-HW`), stack (`B15`), active delay taps. |
 | **L2 Cache / SRAM** | 256 KB, 4-way | **128 B** (32 floats) | **~8–12 cycles** (L1D miss → L2 hit) | Firmware `ctx`, audio buses (`ctx[0..2]`), ramp buffers (`ctx[7..10]`), and per-slot parameter state in L2 SRAM (`STATIC-ONLY`, FW `1.20`); cached `.text`, `.const`, and short delay lines (`<= 32–64 KB`). |
 | **EMIFB SDRAM** | 8 MB off-chip (`705,600` B/slot) | 64 B / 128 B fills | **~65–85 cycles** (page hit)<br>**~110–150+ cycles** (row conflict) | Long delays, loopers, and multi-tap reverb tanks (6 contiguous slots = `4.04 MB`). |
 
@@ -240,4 +240,9 @@ Every fact in this document comes from one of four sources:
 4. **Hardware testing on MS-70CDR+ firmware `1.20` (`VERIFIED-HW`):**
    We tested clean-room delay and reverb effects installed with
    `tools-pedal/pedal_diy.py`. These tests confirmed full `705,600`-byte
-   `instance[3]` buffer usage and stable real-time audio without dropouts.
+   `instance[3]` buffer usage and stable real-time audio without dropouts. A
+   clean-room stereo micro-chorus probe running its 100%-wet delay ring inside
+   `instance[2]` (single-slot `192..644` B and two simultaneous slots at
+   `644` B each) additionally verified `644`-byte per-slot `instance[2]` usage
+   and slot isolation while leaving the trailing `28` bytes (`644..671`)
+   untouched.
