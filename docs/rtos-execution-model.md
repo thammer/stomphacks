@@ -1,8 +1,8 @@
-# RTOS Execution Model, Effect Lifecycle, and UI Isolation
+# RTOS Execution Model and Effect Lifecycle
 
 **Applicability:** Zoom MS-70CDR+, firmware `1.20`
 **Verification status:** `STATIC-ONLY` unless marked `VERIFIED-HW`
-**Scope:** TI SYS/BIOS runtime stack, ZD2 effect lifecycle, and UI isolation
+**Scope:** TI SYS/BIOS runtime stack, ZD2 effect lifecycle, and timer-callback dispatch
 
 > **NOTE:** This document states architectural facts in our own words from
 > public TI TMS320C6745 / SYS/BIOS documentation and static analysis of the
@@ -208,33 +208,7 @@ for signatures.
 
 ---
 
-## 5. UI and LCD Isolation (`STATIC-ONLY`)
-
-Static inspection of the firmware `1.20` `ctx` initializer confirms complete
-separation between ZD2 plugins and the LCD:
-
-- **Full `ctx` audit (`63` entries, `ctx[0..62]`):** Every entry is an audio
-  bus pointer (`ctx[0..2]`), a ramp buffer or helper (`ctx[3..10]`), a
-  DSP/math/filter/trails/BPM/parameter-read function, or a ROM lookup table.
-  `ctx` contains no `set_param`, framebuffer pointer, icon buffer handle, or
-  LCD draw function.
-- **No pointer chain from `instance[0..3]`:**
-  - `instance[0]` indexes an 84-byte (`0x54`) per-slot parameter table in L2
-    SRAM via `ctx[40]` (`get_param`). It contains no UI pointers.
-  - `instance[3]` points to the slot's 705.6 KB SDRAM delay descriptor. The two
-    `2,560`-byte (`160×128` 1-bit) LCD buffers sit after slot 5's delay buffer
-    only by linker placement. No pointer links `instance[3]` to them.
-- **Display ownership:**
-  - The firmware loads effect icons from static `.ZIC` files into a locked icon
-    buffer. It does not render the in-blob `picEffectType` bitmap
-    (`VERIFIED-HW` for `.ZIC` display; `STATIC-ONLY` for the icon buffer lock).
-  - The UI/LCD task owns the `160×128` double buffers and flushes them over SPI
-    using semaphore and mutex synchronization.
-  - `w9` (`GetString`) receives only a scratch text buffer for knob labels.
-
----
-
-## 6. Non-ABI Direct-Memory Hazards
+## 5. Non-ABI Direct-Memory Hazards
 
 > **WARNING:** Do not ship direct firmware-memory access in portable effects.
 > Hardcoded firmware `1.20` addresses crash other firmware versions and other
@@ -248,22 +222,17 @@ separation between ZD2 plugins and the LCD:
    calls a ZD2 handler. `B14` points to the firmware global table, but every
    `*+B14[k]` offset is linker-assigned per build. Do not read or write through
    `B14` in portable effects.
-3. **Execution-context violation:** Calling Task-only SYS/BIOS or SPI routines
-   from the audio Swi triggers RTOS exceptions.
+3. **Execution-context violation:** Calling Task-only SYS/BIOS routines from
+   the audio Swi triggers RTOS exceptions.
 4. **Cache coherency:** DSP writes to SDRAM can stay in L1D/L2 cache and fail
-   to reach EDMA/SPI transfers without explicit cache writeback.
-5. **UI overwrite race:** The UI/LCD task owns the framebuffer and overwrites
-   external pixel writes on the next redraw.
+   to reach EDMA transfers without explicit cache writeback.
 
 ---
 
-## 7. Open Verification Items
+## 6. Open Verification Items
 
 The following items are `STATIC-ONLY` and require hardware verification before
 reliance:
 
 - [ ] Runtime priorities assigned to each Task by the main application task.
 - [ ] Whether slot unload or chain edit cancels pending `ctx+52..80` timers.
-- [ ] Whether any screen on the MS-70CDR+ reads `picEffectType` inside
-      `effectTypeImageInfo`.
-- [ ] Whether `w9` (`GetString`) ever runs outside page open and knob edits.
