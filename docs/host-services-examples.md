@@ -15,6 +15,34 @@
 
 ---
 
+## Sources and Provenance
+
+Every fact in this document comes from one of four sources:
+
+1. **Public Texas Instruments documentation** (calling conventions and RTOS context):
+   - [The C6000 Embedded Application Binary Interface (SPRAB89)](https://www.ti.com/lit/pdf/sprab89):
+     C6000 EABI argument registers (`A4`, `B4`, `A6`, `B6`, `A8`, `B8`),
+     return register (`A4`), and callee-saved register rules used to infer
+     `ctx` function signatures.
+   - [SYS/BIOS (TI-RTOS Kernel) User's Guide (SPRUEX3)](https://www.ti.com/lit/pdf/spruex3):
+     calling-context separation between the audio `Swi` (`Fx_*`) and control
+     `Task` handlers (`_init`, `_onf`, `_edit`, and timer callbacks).
+2. **Static analysis of the 149 stock MS-70CDR+ `.ZD2` files (`STATIC-ONLY`):**
+   We read back all 149 stock `.ZD2` effects from an MS-70CDR+ with firmware
+   `1.20`. We inspected call sites to `ctx[0..62]` across the embedded C6000
+   ELFs to infer argument counts, types, return values, and call ordering.
+3. **Static analysis of the MS-70CDR+ firmware `1.20` updater image (`STATIC-ONLY`):**
+   We extracted the C6745 AIS boot image from the official MS-70CDR+ firmware
+   `1.20` updater and audited the `ctx` table initializer (`ctx[0..62]`) and
+   the `ctx+52..80` timer-callback dispatch task.
+4. **Hardware testing on MS-70CDR+ firmware `1.20` (`VERIFIED-HW`):**
+   We verified `ctx[0..2]` (audio buses), `ctx[3..4]` (`ramp`/`smooth`),
+   `ctx[34]` (`note_to_ms`), `ctx[40]` (`get_param`), and `ctx[43..44]`
+   (`memcpy`/`memset`) in clean-room DIY builds installed with
+   `tools-pedal/pedal_diy.py`.
+
+---
+
 ## Verification Levels and Mandatory Call Rules
 
 | Level | Meaning | Permitted Use |
