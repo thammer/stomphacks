@@ -324,6 +324,9 @@ The commands, in order, one at a time, checking each result before the next:
   walkthrough: the manifest, the kernel rules, what build/REPORT.md proves.
 * [docs/zd2-abi.md](docs/zd2-abi.md) - how effect code talks to the pedal
   firmware: the entry points, the coefficient and state layout, the audio bus.
+* [docs/c6745-memory-hierarchy.md](docs/c6745-memory-hierarchy.md) - TMS320C6745
+  L1D/L2/EMIFB SDRAM cache behavior, `instance[3]` 705 KB slot limits, and
+  cache-friendly DSP access patterns.
 * [docs/effect-ids.md](docs/effect-ids.md) - picking an effect ID and filename
   that collide with nobody.
 * [docs/ip-and-licensing.md](docs/ip-and-licensing.md) - what this repo will

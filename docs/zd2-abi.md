@@ -140,6 +140,10 @@ The memory is not cleared for you. The stock delay, chorus and reverb code
 read for this never clears it, in init or anywhere else, and what one effect
 leaves in the memory is still there when a later instance gets it.
 
+For TMS320C6745 L1D/L2/EMIFB SDRAM cache behavior and cache-friendly access
+patterns for `instance[3]` buffers, see
+[c6745-memory-hierarchy.md](c6745-memory-hierarchy.md).
+
 ### The rules
 
 These are the rules that keep my delays and reverbs stable. Each one is there
