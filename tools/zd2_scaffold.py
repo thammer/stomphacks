@@ -307,8 +307,10 @@ Fx_SFX_{s}_onf:
 ; the call; args/return in the EABI regs (A4, B4, A6 / A4). The parallel
 ; pairs and slot counts are forced by the 5 branch delay slots.
 \t.def __call_stub
+\t.def __c6xabi_call_stub
 \t.align 32
 __call_stub:
+__c6xabi_call_stub:
            STW.D2T1      A2,*B15--[2]
            B.S2          B31               ; enter host fn after 5 delay slots
  ||        STDW.D2T1     A7:A6,*B15--[1]
