@@ -48,10 +48,10 @@ TI SYS/BIOS schedules work in five preemption tiers, from highest to lowest:
 > **NOTE:** Boot starts most tasks at `pri = -1` (inactive). The main
 > application task activates them at runtime.
 
-### 2.1 TI SYS/BIOS API Legality by Thread Type
+### 2.1 TI SYS/BIOS API Legality by Execution Context
 
 TI SYS/BIOS enforces strict calling-context rules across `Hwi`, `Swi`, and
-`Task` threads:
+`Task` contexts:
 
 | Operation | Hwi | Swi (`Fx_*`) | Task (`_init`, `_onf`, `_edit`, timers) |
 |---|---|---|---|
@@ -248,7 +248,7 @@ separation between ZD2 plugins and the LCD:
    calls a ZD2 handler. `B14` points to the firmware global table, but every
    `*+B14[k]` offset is linker-assigned per build. Do not read or write through
    `B14` in portable effects.
-3. **Thread-context violation:** Calling Task-only SYS/BIOS or SPI routines
+3. **Execution-context violation:** Calling Task-only SYS/BIOS or SPI routines
    from the audio Swi triggers RTOS exceptions.
 4. **Cache coherency:** DSP writes to SDRAM can stay in L1D/L2 cache and fail
    to reach EDMA/SPI transfers without explicit cache writeback.

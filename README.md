@@ -326,7 +326,7 @@ The commands, in order, one at a time, checking each result before the next:
   firmware: the entry points, the coefficient and state layout, the audio bus.
 * [docs/rtos-execution-model.md](docs/rtos-execution-model.md) - the single-chip
   TI SYS/BIOS execution tiers, end-to-end ZD2 effect lifecycle (install → boot →
-  runtime → unload), timer-callback threading, and UI/LCD isolation (MS-70CDR+
+  runtime → unload), timer-callback task dispatch, and UI/LCD isolation (MS-70CDR+
   1.20).
 * [docs/effect-ids.md](docs/effect-ids.md) - picking an effect ID and filename
   that collide with nobody.
