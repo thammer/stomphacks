@@ -124,6 +124,8 @@ CALLEE_SAVED = ["A10", "A11", "A12", "A13", "A14", "A15",
 # The host smoothing service rate stock VOL/Bal register (docs/zd2-abi.md
 # ctx word 4): 0x3a77c5f5 ~= 9.456e-4 as float32.
 SMOOTH_RATE_HEX = 0x3A77C5F5
+# Stock int32/Q31 smooth rate (ctx+24 / word 6 smooth_i32; docs/zd2-abi.md).
+SMOOTH_I32_RATE_HEX = 0x003DEB7D
 
 # Generated per-param edit handler, host-smoothed variant: instead of
 # writing coeff[slot] directly (which zipper-clicks on fast sweeps of
@@ -159,6 +161,34 @@ Aw_P{k}_edit:
            MV.L1         A3,A6             ; arg3 = rate
            MV.L2         B0,B31
            CALLP.S2      __call_stub,B3    ; smooth(&coeff[{slot}], target, rate)
+           BNOP.S2X      A1,5              ; return
+"""
+
+SMOOTH_INT32_HANDLER_TEMPLATE = """
+; --- generated int32 edit handler: param '{pname}' (index {k}) -> coeff[{slot}]
+;     HOST-SMOOTHED (ctx word {svc} integer smooth/ramp service)
+\t.def Aw_P{k}_edit
+Aw_P{k}_edit:
+           MV.L2         B4,B5             ; B5 = ctx (survives __call_stub)
+           MVK.S2        160,B4
+           ADD.L2        B5,B4,B4
+           LDW.D2T2      *B4[0],B0         ; host get-param function
+           LDW.D1T1      *A4[1],A6         ; A6 = coefficient table
+           MV.L1X        B3,A1             ; save the return address
+           LDW.D1T1      *A4[0],A4         ; host-call arg (as stock handlers)
+           MVK.L2        {k},B4            ; parameter index {k} = '{pname}'
+           NOP           1
+           CALLP.S2      __call_stub,B3
+ ||        MV.L2         B0,B31            ; A4 = get-param(obj, {k})
+           LDW.D2T2      *+B5[{svc}],B0    ; host int32 smooth/ramp fn (ctx word {svc})
+           MVKL.S1       0x{rate:08x},A3
+           MVKH.S1       0x{rate:08x},A3   ; int32 smoothing rate
+           MVK.S1        {off},A5          ; byte offset of coeff[{slot}]
+           MV.L2X        A4,B4             ; arg2 = target (raw int32)
+           ADD.L1        A6,A5,A4          ; arg1 = &coeff[{slot}]
+           MV.L1         A3,A6             ; arg3 = rate (int32)
+           MV.L2         B0,B31
+           CALLP.S2      __call_stub,B3    ; smooth_i32(&coeff[{slot}], target, rate)
            BNOP.S2X      A1,5              ; return
 """
 
@@ -223,6 +253,50 @@ Aw_P{k}_edit:
            STW.D1T1      A0,*+A6[{slot}]   ; coeff[{slot}] = 0.0 .. 1.0
 """
 
+HANDLER_INT32_TEMPLATE = """
+; --- generated int32 edit handler: param '{pname}' (index {k}) -> coeff[{slot}] ---
+\t.def Aw_P{k}_edit
+Aw_P{k}_edit:
+           MV.L2         B4,B0             ; B0 = ctx
+           MVK.S2        160,B4
+           ADD.L2        B0,B4,B4
+           LDW.D2T2      *B4[0],B0         ; host get-param function
+           LDW.D1T1      *A4[1],A6         ; A6 = coefficient table
+           MV.L1X        B3,A1             ; save the return address
+           LDW.D1T1      *A4[0],A4         ; host-call arg (as stock handlers)
+           MVK.L2        {k},B4            ; parameter index {k} = '{pname}'
+           NOP           1
+           CALLP.S2      __call_stub,B3
+ ||        MV.L2         B0,B31
+           BNOP.S2X      A1,4              ; return (STW rides the last slot)
+           STW.D1T1      A4,*+A6[{slot}]   ; coeff[{slot}] = raw int32 0..{pmax}
+"""
+
+HANDLER_C_TEMPLATE = """
+; --- generated C edit-handler trampoline: param '{pname}' (index {k}, slot {slot}) ---
+\t.ref Aw_P{k}_edit_c
+\t.def Aw_P{k}_edit
+Aw_P{k}_edit:
+           MV.L2         B4,B5             ; B5 = ctx (survives __call_stub)
+           MVK.S2        160,B4
+           ADD.L2        B5,B4,B4
+           LDW.D2T2      *B4[0],B0         ; B0 = host get_param (ctx+160)
+           LDW.D1T1      *A4[1],A7         ; A7 = coeff (instance[1]; survives __call_stub)
+           MV.L1X        B3,A1             ; A1 = return address (survives __call_stub)
+           LDW.D1T1      *A4[0],A4         ; A4 = host param obj (instance[0])
+           MVK.L2        {k},B4            ; B4 = param index k
+           NOP           1
+           CALLP.S2      __call_stub,B3    ; A4 = click = get_param(obj, k)
+ ||        MV.L2         B0,B31
+           MVKL.S2       Aw_P{k}_edit_c,B31
+           MVKH.S2       Aw_P{k}_edit_c,B31 ; B31 = C edit handler
+           MV.L2X        A7,B4             ; B4 = coeff (arg 2)
+           MV.L1X        B5,A6             ; A6 = ctx   (arg 3)
+           MVK.L2        {slot},B6         ; B6 = coeff slot (arg 4)
+           CALLP.S2      __call_stub,B3    ; Aw_P{k}_edit_c(click, coeff, ctx, slot)
+           BNOP.S2X      A1,5              ; return
+"""
+
 # Stock VOL curve handler (decoded stock behavior, independent implementation):
 # Level-like knobs adopt the decoded stock curve:
 # target = v/80 for v <= 80, 1 + (v-80)/40 above (VOLUME_0_80_100 replica,
@@ -285,6 +359,34 @@ CURVE_SMOOTH_TAIL = """\
            MV.L1         A3,A6             ; arg3 = rate
            MV.L2         B0,B31
            CALLP.S2      __call_stub,B3    ; smooth(&coeff[{slot}], target, rate)
+           BNOP.S2X      A1,5              ; return
+"""
+
+SMOOTH_INT32_HANDLER_TEMPLATE = """
+; --- generated int32 edit handler: param '{pname}' (index {k}) -> coeff[{slot}]
+;     HOST-SMOOTHED (ctx word {svc} integer smooth/ramp service)
+\t.def Aw_P{k}_edit
+Aw_P{k}_edit:
+           MV.L2         B4,B5             ; B5 = ctx (survives __call_stub)
+           MVK.S2        160,B4
+           ADD.L2        B5,B4,B4
+           LDW.D2T2      *B4[0],B0         ; host get-param function
+           LDW.D1T1      *A4[1],A6         ; A6 = coefficient table
+           MV.L1X        B3,A1             ; save the return address
+           LDW.D1T1      *A4[0],A4         ; host-call arg (as stock handlers)
+           MVK.L2        {k},B4            ; parameter index {k} = '{pname}'
+           NOP           1
+           CALLP.S2      __call_stub,B3
+ ||        MV.L2         B0,B31            ; A4 = get-param(obj, {k})
+           LDW.D2T2      *+B5[{svc}],B0    ; host int32 smooth/ramp fn (ctx word {svc})
+           MVKL.S1       0x{rate:08x},A3
+           MVKH.S1       0x{rate:08x},A3   ; int32 smoothing rate
+           MVK.S1        {off},A5          ; byte offset of coeff[{slot}]
+           MV.L2X        A4,B4             ; arg2 = target (raw int32)
+           ADD.L1        A6,A5,A4          ; arg1 = &coeff[{slot}]
+           MV.L1         A3,A6             ; arg3 = rate (int32)
+           MV.L2         B0,B31
+           CALLP.S2      __call_stub,B3    ; smooth_i32(&coeff[{slot}], target, rate)
            BNOP.S2X      A1,5              ; return
 """
 
@@ -750,14 +852,29 @@ def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
         if not isinstance(p.get("default"), int) \
                 or not (0 <= p["default"] <= p.get("max", 0)):
             problems.append(f"param '{nm}': integer default 0..max required")
+        ct = p.setdefault("coeff_type", "float32")
+        if ct not in ("float32", "int32"):
+            problems.append(
+                f"param '{nm}': coeff_type must be 'float32' or 'int32', got {ct!r}")
+        elif ct == "int32" and m.get("scaffold") != "cleanroom":
+            problems.append(
+                f"param '{nm}': coeff_type 'int32' requires the cleanroom scaffold")
         # "smooth": true -> host-smoothed handler at the stock rate;
         # a number -> host-smoothed at that rate (probe/tuning use);
         # absent/false -> direct write (right for discrete params).
         sm = p.get("smooth", False)
         if sm is True:
-            p["smooth_hex"] = SMOOTH_RATE_HEX
+            p["smooth_hex"] = (SMOOTH_I32_RATE_HEX if ct == "int32"
+                               else SMOOTH_RATE_HEX)
         elif sm is False or sm is None:
             p["smooth_hex"] = None
+        elif ct == "int32":
+            if isinstance(sm, int) and not isinstance(sm, bool) and 1 <= sm <= 0x7FFFFFFF:
+                p["smooth_hex"] = sm
+            else:
+                problems.append(
+                    f"param '{nm}': smooth for coeff_type 'int32' must be "
+                    "true/false or a positive 32-bit integer rate")
         elif isinstance(sm, (int, float)) and 0 < sm < 1e6:
             p["smooth_hex"] = f32_hex(float(sm))
         else:
@@ -780,14 +897,16 @@ def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
                             f"{free_slots} (or an explicit 2 or 3, which "
                             "warns)")
         # "smooth_service": which ctx service word the smoothed handler
-        # calls: 4 = the smooth service (stock VOL/Bal; default) or
-        # 3 = the ramp service (identical 3-arg contract, docs/zd2-abi.md
-        # words 3/4; stock drives coeff[3] levels through it at rate
-        # 705.6, which you pass via "smooth": 705.6).
-        svc = p.get("smooth_service", 4)
-        if svc not in (3, 4):
-            problems.append(f"param '{nm}': smooth_service must be 3 or 4")
-        elif svc != 4 and p.get("smooth_hex") is None:
+        # calls: for float32, 4 = smooth (default) or 3 = ramp; for int32,
+        # 6 = smooth_i32 (default) or 5 = ramp_i32 (docs/zd2-abi.md).
+        default_svc = 6 if ct == "int32" else 4
+        valid_svcs = (5, 6) if ct == "int32" else (3, 4)
+        svc = p.get("smooth_service", default_svc)
+        if svc not in valid_svcs:
+            problems.append(
+                f"param '{nm}': smooth_service for coeff_type '{ct}' must be "
+                f"{valid_svcs[0]} or {valid_svcs[1]}")
+        elif "smooth_service" in p and p.get("smooth_hex") is None:
             problems.append(f"param '{nm}': smooth_service requires smooth")
         p["smooth_svc"] = svc
         # "handler_asm": "<file>" -> splice a hand-written edit handler for
@@ -847,6 +966,9 @@ def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
                     problems.append(f"param '{nm}': values and smooth are "
                                     "mutually exclusive (a selector must step, "
                                     "not ramp, between values)")
+        if ct == "int32" and p.get("curve") is not None:
+            problems.append(
+                f"param '{nm}': coeff_type 'int32' and curve are mutually exclusive")
         if len(nm) > VALUE_UI_CHARS:
             warn(f"param '{nm}': the NAME is {len(nm)} chars; the pedal "
                  f"truncates past {VALUE_UI_CHARS} unless selected")
@@ -908,6 +1030,7 @@ def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
                                     f"{hp}")
                 else:
                     p["handler_asm_path"] = str(hp)
+        p["edit_c"] = False   # populated after cl6x by detect_edit_c_handlers()
     expl_slots = [p.get("slot") for p in m["params"]
                   if p.get("slot") is not None]
     if len(set(expl_slots)) != len(expl_slots):
@@ -1372,6 +1495,10 @@ def macro_name(pname: str) -> str:
     return "SH_PARAM_" + re.sub(r"[^A-Za-z0-9]", "_", pname).upper()
 
 
+def edit_macro_name(pname: str) -> str:
+    return "SH_EDIT_" + re.sub(r"[^A-Za-z0-9]", "_", pname).upper()
+
+
 # --------------------------------------------------------------------------
 # generation
 # --------------------------------------------------------------------------
@@ -1385,6 +1512,7 @@ def gen_params_header(m: dict) -> str:
         " * ABI: docs/zd2-abi.md. */",
         "#ifndef SH_PARAMS_H",
         "#define SH_PARAMS_H",
+        "#include <stdint.h>",
         "",
         "/* the scaffold param table points at this symbol; the pragma places",
         " * the kernel in the dedicated .audio section (vaddr 0x7800), unless",
@@ -1436,12 +1564,54 @@ def gen_params_header(m: dict) -> str:
     for p in m["params"]:
         if p.get("curve") == "stock_vol":
             rng = "stock VOL curve amplitude 0..1.5 (unity at 80)"
+        elif p.get("coeff_type") == "int32":
+            rng = f"int32 0..{p['max']}"
         else:
             rng = "coeff 0..1"
         lines.append(
             f"#define {macro_name(p['name'])} {p['slot']}"
             f"  /* '{p['name']}' knob 0..{p['max']} -> {rng},"
             f" default {p['default']} */")
+    lines += [
+        "",
+        "/* host parameter ramp/smoothing helpers (ctx[3..6]; docs/zd2-abi.md) */",
+        "typedef void (*sh_ramp_f32_fn)(float *dest, float target, float rate);",
+        "typedef void (*sh_ramp_i32_fn)(int32_t *dest, int32_t target, int32_t rate);",
+        "",
+        "static inline void sh_ramp_f32(void **ctx, float *dest, float target, float rate) {",
+        "    sh_ramp_f32_fn fn = ctx ? (sh_ramp_f32_fn)ctx[3] : (sh_ramp_f32_fn)0;",
+        "    if (fn) fn(dest, target, rate); else *dest = target;",
+        "}",
+        "",
+        "static inline void sh_smooth_f32(void **ctx, float *dest, float target, float rate) {",
+        "    sh_ramp_f32_fn fn = ctx ? (sh_ramp_f32_fn)ctx[4] : (sh_ramp_f32_fn)0;",
+        "    if (fn) fn(dest, target, rate); else *dest = target;",
+        "}",
+        "",
+        "static inline void sh_ramp_i32(void **ctx, int32_t *dest, int32_t target, int32_t rate) {",
+        "    sh_ramp_i32_fn fn = ctx ? (sh_ramp_i32_fn)ctx[5] : (sh_ramp_i32_fn)0;",
+        "    if (fn) fn(dest, target, rate); else *dest = target;",
+        "}",
+        "",
+        "static inline void sh_smooth_i32(void **ctx, int32_t *dest, int32_t target, int32_t rate) {",
+        "    sh_ramp_i32_fn fn = ctx ? (sh_ramp_i32_fn)ctx[6] : (sh_ramp_i32_fn)0;",
+        "    if (fn) fn(dest, target, rate); else *dest = target;",
+        "}",
+        "",
+        "/* bind a SH_EDIT_<NAME> hook to a shared static C helper */",
+        "#define SH_BIND_EDIT(target, fn) \\",
+        "    void target(int click, float *coeff, void **ctx, int slot) { \\",
+        "        fn(click, coeff, ctx, slot); \\",
+        "    }",
+        "",
+        "/* optional C edit-handler hooks: define void SH_EDIT_<NAME>(...) in your",
+        " * .c file (or bind with SH_BIND_EDIT) and the builder auto-wires it */",
+    ]
+    for p in m["params"]:
+        k = p["index"]
+        lines.append(f"#define {edit_macro_name(p['name'])} Aw_P{k}_edit_c")
+        lines.append(
+            f"void Aw_P{k}_edit_c(int click, float *coeff, void **ctx, int slot);")
     lines += ["", "#endif /* SH_PARAMS_H */", ""]
     return "\n".join(lines)
 
@@ -1535,13 +1705,21 @@ def param_default_coeff(p: dict) -> float:
     return d / p["max"]
 
 
+def param_default_word(p: dict) -> int:
+    """ROM _Coe 32-bit word for a param: raw int32 default click when
+    coeff_type == 'int32', otherwise IEEE-754 float32 bits."""
+    if p.get("coeff_type") == "int32":
+        return p["default"] & 0xFFFFFFFF
+    return f32_hex(param_default_coeff(p))
+
+
 def gen_coe_words(m: dict) -> str:
     # the scaffold's _Coe is 16 words
     import zd2_scaffold
     n_words = zd2_scaffold.COE_WORDS
     coe = [0] * n_words
     for p in m["params"]:
-        coe[p["slot"]] = f32_hex(param_default_coeff(p))
+        coe[p["slot"]] = param_default_word(p)
     lines = []
     slot_notes = {0: "bypass fade (host)", 1: "bypass fade (host)",
                   2: "reserved", 4: "unknown host writer, keep 0"}
@@ -1571,6 +1749,9 @@ def gen_handlers(m: dict) -> str:
                 out.append(f"\n; --- CUSTOM handler asm ({Path(hp).name}), "
                            "spliced verbatim (manifest handler_asm) ---\n"
                            + src + "\n")
+        elif p.get("edit_c"):
+            out.append(HANDLER_C_TEMPLATE.format(
+                pname=p["name"], k=p["index"], slot=p["slot"]))
         elif p.get("curve") == "stock_vol":
             smoothed = p["smooth_hex"] is not None
             tail = CURVE_SMOOTH_TAIL if smoothed else CURVE_DIRECT_TAIL
@@ -1582,11 +1763,21 @@ def gen_handlers(m: dict) -> str:
                            "stock Out_Lv architecture)"
                            if smoothed else "+ direct write")))
         elif p["smooth_hex"] is not None:
-            out.append(SMOOTH_HANDLER_TEMPLATE.format(
+            if p.get("coeff_type") == "int32":
+                out.append(SMOOTH_INT32_HANDLER_TEMPLATE.format(
+                    pname=p["name"], k=p["index"], slot=p["slot"],
+                    rate=p["smooth_hex"], off=p["slot"] * 4,
+                    svc=p["smooth_svc"]))
+            else:
+                out.append(SMOOTH_HANDLER_TEMPLATE.format(
+                    pname=p["name"], k=p["index"], slot=p["slot"],
+                    pmax=p["max"], scale=f32_hex(1.0 / p["max"]),
+                    rate=p["smooth_hex"], off=p["slot"] * 4,
+                    svc=p["smooth_svc"]))
+        elif p.get("coeff_type") == "int32":
+            out.append(HANDLER_INT32_TEMPLATE.format(
                 pname=p["name"], k=p["index"], slot=p["slot"],
-                pmax=p["max"], scale=f32_hex(1.0 / p["max"]),
-                rate=p["smooth_hex"], off=p["slot"] * 4,
-                svc=p["smooth_svc"]))
+                pmax=p["max"]))
         else:
             out.append(HANDLER_TEMPLATE.format(
                 pname=p["name"], k=p["index"], slot=p["slot"],
@@ -1602,7 +1793,12 @@ def gen_handlers(m: dict) -> str:
 
 def handler_landmarks(p: dict) -> tuple:
     """dis6x-normalized landmark instructions for one generated handler
-    (direct/smooth/curve variant), used by verify_cleanroom."""
+    (direct/smooth/curve/edit_c variant), used by verify_cleanroom."""
+    if p.get("edit_c"):
+        return (f"MVK.L2 {p['index']},B4",
+                f"MVK.L2 {p['slot']},B6",
+                "CALLP.S2 __call_stub",
+                "BNOP.S2X A1,5")
     if p.get("curve") == "stock_vol":
         frags = (f"MVK.L2 {p['index']},B4",
                  "INTSP.L1 A4,A7", "CMPLT.L1 A4,A8,A0",
@@ -1618,13 +1814,23 @@ def handler_landmarks(p: dict) -> tuple:
                             "ADD.L1 A6,A5,A4", "BNOP.S2X A1,5")
         return frags + (f"STW.D1T1 A9,*+A6[{p['slot']}]", "BNOP.S2X A1,4")
     if p["smooth_hex"] is not None:
+        mvkh = f"MVKH.S1 0x{p['smooth_hex'] & 0xFFFF0000:04x},A3"
+        if p.get("coeff_type") == "int32":
+            return (f"MVK.L2 {p['index']},B4",
+                    f"LDW.D2T2 *+B5[{p['smooth_svc']}],B0",
+                    f"MVK.S1 0x{p['slot'] * 4:04x},A5",
+                    "ADD.L1 A6,A5,A4",
+                    mvkh, "MV.L2X A4,B4", "BNOP.S2X A1,5")
         return (f"MVK.L2 {p['index']},B4",
                 f"LDW.D2T2 *+B5[{p['smooth_svc']}],B0",
                 f"MVK.S1 0x{p['slot'] * 4:04x},A5",
                 "ADD.L1 A6,A5,A4",
-                f"MVKH.S1 0x{p['smooth_hex'] & 0xFFFF0000:08x},A3",
-                "INTSP.L1 A4,A0", "MPYSP.M1 A0,A3,A0",
+                mvkh, "INTSP.L1 A4,A0", "MPYSP.M1 A0,A3,A0",
                 "BNOP.S2X A1,5")
+    if p.get("coeff_type") == "int32":
+        return (f"MVK.L2 {p['index']},B4",
+                f"STW.D1T1 A4,*+A6[{p['slot']}]",
+                "CALLP.S2 __call_stub", "BNOP.S2X A1,4")
     return (f"MVK.L2 {p['index']},B4",
             f"STW.D1T1 A0,*+A6[{p['slot']}]",
             "CALLP.S2 __call_stub", "INTSP.L1 A4,A0",
@@ -1732,6 +1938,7 @@ def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
     text = built.get_section_by_name(".text")
     text_cap = 768 + 128 * len(m["params"])   # scaffold + per-handler budget
     text_cap += 96 * sum(1 for p in m["params"] if p.get("curve"))
+    text_cap += 1024 * sum(1 for p in m["params"] if p.get("edit_c"))
     for hp in sorted({p["handler_asm_path"] for p in m["params"]
                       if p.get("handler_asm_path")}):
         # custom handler asm: budget 4 B per instruction-looking line + slack
@@ -1828,7 +2035,7 @@ def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
                              symtab[f"_Fx_SFX_{s}_Coe"] - cbase)
     assigned = {p["slot"] for p in m["params"]}
     for p in m["params"]:
-        want = f32_hex(param_default_coeff(p))
+        want = param_default_word(p)
         assert coe[p["slot"]] == want, \
             f"_Coe[{p['slot']}] = {coe[p['slot']]:#x}, want {want:#x}"
     for i in range(cr.COE_WORDS):
@@ -1928,6 +2135,9 @@ def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
                           "landmark check SKIPPED; hand-review "
                           f"{m['filename']}.text.dis before upload")
             continue
+        if p.get("edit_c"):
+            csym = f"Aw_P{p['index']}_edit_c"
+            assert csym in symtab, f"edit_c handler symbol {csym} not in symtab"
         i = stream.index(lbl)
         block = "\n".join(stream[i:i + (50 if p.get("curve") else 26)])
         for frag in handler_landmarks(p):
@@ -2223,6 +2433,53 @@ def make_icon(m: dict, builddir: Path, report: list) -> Path:
 # main
 # --------------------------------------------------------------------------
 
+def detect_edit_c_handlers(m: dict, obj_path: Path) -> None:
+    """Inspect kernel_c.obj's .symtab to auto-detect defined Aw_P<k>_edit_c
+    C edit handlers (from void SH_EDIT_<NAME>(...) or SH_BIND_EDIT). Also
+    fails loudly on unexpanded SH_EDIT_* typo symbols or conflicts with
+    handler_asm / curve / smooth."""
+    from elftools.elf.elffile import ELFFile
+
+    with open(obj_path, "rb") as f:
+        elf = ELFFile(f)
+        symtab = elf.get_section_by_name(".symtab")
+        syms = [
+            s for s in (symtab.iter_symbols() if symtab else ())
+            if s.name and s["st_shndx"] != "SHN_UNDEF"
+        ]
+        defined = {s.name for s in syms if s["st_info"]["bind"] == "STB_GLOBAL"}
+        local_defined = {s.name for s in syms if s["st_info"]["bind"] != "STB_GLOBAL"}
+
+    bad_typos = sorted(s for s in (defined | local_defined)
+                       if s.startswith("SH_EDIT_"))
+    if bad_typos:
+        valid = ", ".join(edit_macro_name(p["name"]) for p in m["params"])
+        die(f"kernel defines unexpanded edit-handler symbol(s) {bad_typos} "
+            f"(likely a typo); valid macros for this manifest: {valid}")
+
+    problems = []
+    for p in m["params"]:
+        csym = f"Aw_P{p['index']}_edit_c"
+        if csym not in defined:
+            if csym in local_defined:
+                problems.append(
+                    f"param '{p['name']}': {edit_macro_name(p['name'])} "
+                    "must have external linkage (remove 'static')")
+            p["edit_c"] = False
+            continue
+        nm = p["name"]
+        if p.get("handler_asm_path") is not None:
+            problems.append(f"param '{nm}': {edit_macro_name(nm)} and handler_asm are mutually exclusive")
+        if p.get("curve") is not None:
+            problems.append(f"param '{nm}': {edit_macro_name(nm)} and curve are mutually exclusive")
+        if p.get("smooth_hex") is not None:
+            problems.append(f"param '{nm}': {edit_macro_name(nm)} and smooth are mutually exclusive")
+        p["edit_c"] = True
+        print(f"   auto-wired C edit handler: {edit_macro_name(nm)} ({csym})")
+    if problems:
+        die("; ".join(problems))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         description="Build a ZD2 effect from a C kernel + manifest "
@@ -2314,6 +2571,7 @@ def build_effect(m: dict, mpath: Path, builddir: Path) -> None:
         + [f"--include_path={d}" for d in includes if d.is_dir()]
         + ["-c", kernel, f"--output_file={builddir / 'kernel_c.obj'}"],
         cwd=builddir)
+    detect_edit_c_handlers(m, builddir / "kernel_c.obj")
 
     print("== 3. generate the clean-room asm ==")
     (builddir / f"{fname}.asm").write_text(

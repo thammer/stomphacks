@@ -233,6 +233,7 @@ The less common keys:
 | Key | What it does |
 |---|---|
 | values: ["A", "B"] | (on a param) Makes the knob a selector: the pedal renders these labels instead of an integer. 5 chars or less displays fully. The wfsplit/wfswap/wfmerge manifests show it in use. |
+| coeff_type: "int32" | (on a param) Store `coeff[slot]` and ROM `_Coe[slot]` as a 32-bit integer (`"float32"` is the default). Without a custom C edit handler, the generated handler writes the raw knob click (`0..max`) directly — or routes it through `smooth_i32` / `ramp_i32` (`ctx[6]` / `ctx[5]`) when `"smooth"` is set. With a custom C edit handler (e.g. Q31 fixed-point + `sh_smooth_i32`), `_Coe[slot]` is initialized to `default` as an `int32` instead of `float32` bits. Mutually exclusive with `curve`. |
 | kernel_section: "text" | Put the kernel in .text instead of the 1472-byte .audio section. For big kernels. Stock-precedented: the big stock reverbs run entirely from .text. Budget 24 KB, which keeps the code below the .audio section at 0x7800 (30,720 bytes) even with ten knobs, the most the build takes. |
 | allow_stack: true | Let the kernel use the stack and callee-saved registers. Stock-precedented. Calls are still banned, and this needs opt_for_space: null, because any -ms level makes the compiler CALL a save helper. |
 | opt_for_space: 3 | The default. Plain -O2 (null) unrolls hard, and a kernel can quintuple in size and blow the .audio budget. |
@@ -362,18 +363,60 @@ rather than bypasses something: the validation build was a bus merger whose
 footswitch picks between two effect groups, so UNLATCH gives
 hold-one-group, release-for-the-other switching.
 
+## Custom C edit handlers
+
+When the user turns a knob — and when the effect loads — an edit handler
+translates the knob's integer value (`0..max`) into `coeff[slot]`, which your
+audio kernel reads from `instance[1]`. By default, integer parameter values are
+scaled linearly to floats (`0.0..1.0`).
+
+To use a non-linear curve or update multiple coefficient slots, define
+`SH_EDIT_<NAME>` in your `.c` file — no manifest key is required:
+
+```c
+void SH_EDIT_TONE(int click, float *coeff, void **ctx, int slot) {
+    (void)ctx;
+    float x = (float)click * 0.01f;
+    coeff[slot] = 0.055f + 0.72f * (x * x);
+}
+```
+
+* Define `SH_EDIT_<NAME>` with external linkage (not `static`). It is mutually
+  exclusive with `handler_asm`, `curve`, and `smooth` on the same parameter.
+* Use `SH_BIND_EDIT(SH_EDIT_<NAME>, my_helper)` to bind multiple knobs to one
+  shared `static` function (see [edit-handler-examples.md](edit-handler-examples.md)).
+* `sh_params.h` provides `sh_ramp_f32`, `sh_smooth_f32`, `sh_ramp_i32`, and
+  `sh_smooth_i32` wrappers around the host ramp/smoothing services (falling
+  back to a direct write when `ctx` or the service pointer is `NULL`).
+* Set `"coeff_type": "int32"` on a parameter in `manifest.json` if its slot
+  holds an `int32_t` (for example, a raw selector index or Q31 value) so the
+  built-in handler stores the raw integer (or routes it through
+  `smooth_i32` / `ramp_i32` when `"smooth"` is set) and `_Coe[slot]` starts as
+  an integer rather than `float32` bits.
+
+See [edit-handler-examples.md](edit-handler-examples.md) for patterns (clean
+blend, drive taper, LFO rate, host smoothing) and
+[zd2-abi.md](zd2-abi.md#edit-handler-execution-model) for the
+`instance[0]`/`_Coe` lifecycle and preemption rules.
+
 ## The kernel
 
 The generated `build/sh_params.h` defines the macros.
 
 * Signature: `void SH_AUDIO_FN(void **instance, void **ctx)`, called once per
   audio block.
-* The effect bus is `(float *)ctx[1]`, processed IN PLACE: 16 frames of channel
-  A at [0..15], channel B at [16..31] (`SH_CH_B_OFFSET`). 44.1 kHz, float32.
-* Knob values arrive as floats 0..1 (knob/max) in `coeff[SH_PARAM_<NAME>]`. The
-  exception is a `"curve": "stock_vol"` knob, where the coefficient IS the
-  curved amplitude, 0..1.5.
-* `coeff[SH_COEFF_BYPASS]` is the firmware's bypass crossfade, ramping 0..1.
+* The effect bus is `(float *)ctx[1]` (`SH_CTX_EFF`), processed IN PLACE: 16
+  frames of channel A at [0..15], channel B at [16..31] (`SH_CH_B_OFFSET`).
+  44.1 kHz, float32.
+* Knob values live in `instance[1]` at `SH_PARAM_<NAME>`:
+  * For default `"coeff_type": "float32"` knobs, read `const float *coef =
+    (const float *)instance[1]` (`0..1` = `knob/max`, `0..1.5` amplitude for
+    `"curve": "stock_vol"`, or whatever `float` a custom `SH_EDIT_<NAME>`
+    handler writes; see [Custom C edit handlers](#custom-c-edit-handlers)).
+  * For `"coeff_type": "int32"` knobs, read `const int32_t *icoef = (const
+    int32_t *)instance[1]` (raw `0..max` clicks by default, or whatever
+    `int32_t` / Q31 value a custom `SH_EDIT_<NAME>` handler writes).
+* `coef[SH_COEFF_BYPASS]` is the firmware's bypass crossfade, ramping `0..1`.
   Mix `dry * (1 - fade) + wet * fade` and bypass is exact and click-free.
 * Per-instance state lives at `instance[2]`, `state_bytes` of it, zeroed at
   init.
