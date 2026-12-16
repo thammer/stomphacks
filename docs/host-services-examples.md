@@ -57,29 +57,33 @@
 
 ```c
 #include <stdint.h>
-#include "sh_params.h"
 
-typedef void (*sh_smooth_fn)(float *dst, float target, float rate);
+typedef void (*host_smooth_fn)(float *dst, float target, float rate);
+typedef int  (*host_note_ms_fn)(int note_idx, int max_ms);
 
-static void safe_host_smooth(void **ctx, float *dst, float target, float rate) {
-    if (!ctx || !dst) return;
-    if (!(target > -8.0f && target < 8.0f)) target = 0.0f;
-    sh_smooth_fn fn = (sh_smooth_fn)ctx[4];   /* ctx+16 */
-    if (fn) {
-        fn(dst, target, rate);
+static void write_smoothed_coeff(void **ctx, float *slot_ptr,
+                                 float value, float rate) {
+    if (!ctx || !slot_ptr) return;
+    if (!(value > -8.0f && value < 8.0f)) value = 0.0f;
+
+    host_smooth_fn smooth = (host_smooth_fn)ctx[4];  /* ctx+16 */
+    if (smooth) {
+        smooth(slot_ptr, value, rate);
     } else {
-        *dst = target;                        /* fail-closed direct store */
+        *slot_ptr = value;
     }
 }
 
-typedef int (*sh_note_to_ms_fn)(int note_idx, int max_ms);
+static float lookup_note_ms(void **ctx, int note_idx,
+                            int max_ms, float default_ms) {
+    if (!ctx || max_ms <= 0) return default_ms;
 
-static float safe_note_to_ms(void **ctx, int note_idx, int max_ms, float fallback_ms) {
-    if (!ctx || max_ms <= 0) return fallback_ms;
-    sh_note_to_ms_fn fn = (sh_note_to_ms_fn)ctx[34];   /* ctx+136 */
-    if (!fn) return fallback_ms;
-    int ms = fn(note_idx, max_ms);
-    return (ms > 0 && ms <= max_ms) ? (float)ms : fallback_ms;
+    host_note_ms_fn note_to_ms = (host_note_ms_fn)ctx[34];  /* ctx+136 */
+    if (!note_to_ms) return default_ms;
+
+    int result = note_to_ms(note_idx, max_ms);
+    if (result <= 0 || result > max_ms) return default_ms;
+    return (float)result;
 }
 ```
 
@@ -103,99 +107,111 @@ and curve mapping without linking local math routines.
 | `ctx+220` | 55 | `float powf(float base, float exp)` | `base >= 0.0f` for fractional `exp` | Software float32 power (`base^exp`) for knob taper curves. |
 | `ctx+240` | 60 | `float int_to_float(int32_t x)` | Any `int32_t` | Converts signed `int32_t` clicks to `float32` before `ctx+192` or `ctx+144`. |
 
-### 2.1 Fail-Closed C Example (dB Threshold and Tapered Frequency)
+### 2.1 Fail-Closed C Example (dB Gain and Curved Frequency)
 
 ```c
 #include <stdint.h>
 
-typedef float (*sh_db_to_lin_fn)(float db);
-typedef float (*sh_divf_fn)(float a, float b);
-typedef float (*sh_powf_fn)(float base, float exp);
-typedef float (*sh_int_to_float_fn)(int32_t x);
+typedef float (*host_db_lin_fn)(float db);
+typedef float (*host_divf_fn)(float num, float den);
+typedef float (*host_powf_fn)(float base, float exp);
+typedef float (*host_i2f_fn)(int32_t value);
 
-static float safe_db_to_lin(void **ctx, float db, float fallback) {
-    if (!ctx || !ctx[36]) return fallback;               /* ctx+144 */
+static float db_to_gain_guarded(void **ctx, float db, float default_gain) {
+    if (!ctx) return default_gain;
+    host_db_lin_fn convert = (host_db_lin_fn)ctx[36];  /* ctx+144 */
+    if (!convert) return default_gain;
+
     if (db < -120.0f) db = -120.0f;
-    if (db >  24.0f)  db =  24.0f;
-    float lin = ((sh_db_to_lin_fn)ctx[36])(db);
-    if (!(lin >= 0.0f && lin <= 16.0f)) return fallback;
-    return lin;
+    if (db >   24.0f) db =   24.0f;
+
+    float gain = convert(db);
+    if (!(gain >= 0.0f && gain <= 16.0f)) return default_gain;
+    return gain;
 }
 
-static float safe_taper_freq(void **ctx, int click, float f_min, float f_span, float gamma) {
-    if (!ctx || !ctx[48] || !ctx[55] || !ctx[60]) return f_min;
-    if (click < 0)   click = 0;
-    if (click > 100) click = 100;
+static float map_knob_frequency(void **ctx, int knob_step,
+                                float low_hz, float range_hz, float curve_exp) {
+    if (!ctx) return low_hz;
+    host_i2f_fn  to_float = (host_i2f_fn)ctx[60];   /* ctx+240 */
+    host_divf_fn divide   = (host_divf_fn)ctx[48];  /* ctx+192 */
+    host_powf_fn power    = (host_powf_fn)ctx[55];  /* ctx+220 */
+    if (!to_float || !divide || !power) return low_hz;
 
-    float fclick = ((sh_int_to_float_fn)ctx[60])(click);       /* ctx+240 */
-    float norm   = ((sh_divf_fn)ctx[48])(fclick, 100.0f);      /* ctx+192 */
-    if (!(norm >= 0.0f && norm <= 1.0f)) norm = 0.0f;
+    if (knob_step < 0)   knob_step = 0;
+    if (knob_step > 100) knob_step = 100;
 
-    float curved = ((sh_powf_fn)ctx[55])(norm, gamma);         /* ctx+220 */
-    if (!(curved >= 0.0f && curved <= 1.0f)) curved = 0.0f;
+    float unit = divide(to_float((int32_t)knob_step), 100.0f);
+    if (!(unit >= 0.0f && unit <= 1.0f)) unit = 0.0f;
 
-    return f_min + f_span * curved;
+    float shaped = power(unit, curve_exp);
+    if (!(shaped >= 0.0f && shaped <= 1.0f)) shaped = 0.0f;
+
+    return low_hz + range_hz * shaped;
 }
 ```
 
 ---
 
-## 3. Host Biquad Designers and Atomic Coefficient Copy (`STATIC-ONLY`)
+## 3. Atomic Coefficient Copy (`ctx+44`, `STATIC-ONLY`)
 
-Stock filter edit handlers use a two-step pipeline:
-
-1. Compute 5 biquad floats into a stack buffer via `ctx+140` or `ctx+244`.
-2. Commit the 20-byte block into `instance[1]` via `ctx+44` (`copy_coeffs`) so
-   the audio Swi never reads a half-updated filter.
-
-> **CAUTION:** Exact coefficient ordering (`b0..a2`), `a1`/`a2` sign
-> convention, and `type` enum values are unverified on hardware. Validate them
-> in a scratch patch before you wire them to a custom biquad loop.
+`ctx+44` (`copy_coeffs`) provides a general-purpose, preemption-safe block copy
+into `instance[1]`. Any edit handler that updates several linked coefficients at
+once can compute them in a local stack buffer and commit the block with
+`ctx+44` so the audio Swi does not read a half-updated set.
 
 | Offset | Word | Inferred Signature | Preconditions | Role and Causal Chain |
 |---|---:|---|---|---|
-| `ctx+44` | 11 | `void copy_coeffs(float *dst, const float *src, int nbytes)` | `dst` inside `instance[1]`; `nbytes` multiple of 4 | Copies `nbytes` (typically `20`) into `instance[1]` safely against audio preemption. |
-| `ctx+140` | 35 | `void calc_biquad_a(float *out5, float freq_hz, float gain, int flags, float q, int type)` | `out5` holds 5 floats; `20 <= freq_hz <= 18000`; `q > 0` | Computes 5 biquad floats into `out5` (observed with `flags = 0`, `q = 0.9f`, `type = 4`). |
-| `ctx+244` | 61 | `void calc_biquad_b(float *out5, float freq_hz, float gain, int flags, float q, int type)` | Same as `ctx+140` | Second biquad designer (observed in chorus tone handlers with `q = 0.78f`, `type = 0`). |
+| `ctx+44` | 11 | `void copy_coeffs(float *dst, const float *src, int nbytes)` | `dst` inside `instance[1]`; `nbytes` multiple of 4 | Commits a multi-word coefficient block (`nbytes`) into `instance[1]` safely against audio preemption. |
 
-### 3.1 Fail-Closed C Example
+### 3.1 Fail-Closed C Example (Atomic Multi-Slot Coefficient Update)
 
 ```c
 #include <stdint.h>
 
-typedef void (*sh_copy_coeffs_fn)(float *dst, const float *src, int nbytes);
-typedef void (*sh_calc_biquad_a_fn)(float *out5, float freq_hz, float gain,
-                                    int flags, float q, int type);
+typedef void (*host_copy_fn)(float *dst, const float *src, int nbytes);
 
-static int all_finite_biquad(const float c[5]) {
-    for (int i = 0; i < 5; i++) {
-        if (!(c[i] > -64.0f && c[i] < 64.0f)) return 0;
+static int block_is_sane(const float *vals, int count) {
+    for (int i = 0; i < count; i++) {
+        if (!(vals[i] > -64.0f && vals[i] < 64.0f)) return 0;
     }
     return 1;
 }
 
-static void safe_update_biquad(void **ctx, float *coeff_dst, float freq_hz, float q, int type) {
-    if (!ctx || !coeff_dst) return;
-    sh_calc_biquad_a_fn design = (sh_calc_biquad_a_fn)ctx[35]; /* ctx+140 */
-    sh_copy_coeffs_fn   commit = (sh_copy_coeffs_fn)ctx[11];   /* ctx+44  */
-    if (!design || !commit) return;
+static void commit_coeff_block(void **ctx, float *target_slots,
+                               const float *new_vals, int count) {
+    if (!ctx || !target_slots || !new_vals || count <= 0 || count > 16) return;
+    if (!block_is_sane(new_vals, count)) return;
 
-    if (freq_hz < 20.0f)    freq_hz = 20.0f;
-    if (freq_hz > 18000.0f) freq_hz = 18000.0f;
-    if (q < 0.1f)           q = 0.1f;
-    if (q > 10.0f)          q = 10.0f;
-
-    float tmp[5] = { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-    design(tmp, freq_hz, 0.0f, 0, q, type);
-    if (all_finite_biquad(tmp)) {
-        commit(coeff_dst, tmp, (int)sizeof(tmp));
+    host_copy_fn copy = (host_copy_fn)ctx[11];  /* ctx+44 */
+    if (copy) {
+        copy(target_slots, new_vals, count * (int)sizeof(float));
+    } else {
+        for (int i = 0; i < count; i++) target_slots[i] = new_vals[i];
     }
 }
 ```
 
 ---
 
-## 4. Additional BPM-Sync Helpers (`STATIC-ONLY`)
+## 4. Host Filter Coefficient Helpers (`ctx+140`, `ctx+244`, `STATIC-ONLY`)
+
+Two host helpers compute 5-float biquad coefficient blocks into a local stack
+buffer. In stock filter and chorus tone handlers, these calls are paired with
+`ctx+44` (`copy_coeffs`) to commit the 20-byte block into `instance[1]`.
+
+> **CAUTION:** Exact coefficient ordering (`b0..a2`), `a1`/`a2` sign
+> convention, and `type` enum values are unverified on hardware. Validate them
+> in a scratch patch before you use them.
+
+| Offset | Word | Inferred Signature | Preconditions | Role and Causal Chain |
+|---|---:|---|---|---|
+| `ctx+140` | 35 | `void calc_biquad_a(float *out5, float freq_hz, float gain, int flags, float q, int type)` | `out5` holds 5 floats; `20 <= freq_hz <= 18000`; `q > 0` | Computes 5 biquad floats into `out5` (observed with `flags = 0`, `q = 0.9f`, `type = 4`), then committed with `ctx+44`. |
+| `ctx+244` | 61 | `void calc_biquad_b(float *out5, float freq_hz, float gain, int flags, float q, int type)` | Same as `ctx+140` | Second biquad helper (observed in chorus tone handlers with `q = 0.78f`, `type = 0`), then committed with `ctx+44`. |
+
+---
+
+## 5. Additional BPM-Sync Helpers (`STATIC-ONLY`)
 
 Two adjacent slots complement hardware-validated `ctx+136` (`note_to_ms`):
 
@@ -204,22 +220,27 @@ Two adjacent slots complement hardware-validated `ctx+136` (`note_to_ms`):
 | `ctx+128` | 32 | `int32_t lfo_note_to_inc(uint8_t note_idx)` | Valid `note_idx` (`0..23`) | Converts a note subdivision to a Q31 LFO phase increment at the global BPM. |
 | `ctx+132` | 33 | `int note_to_ms_alt(uint8_t note_idx, int max_ms)` | Valid `note_idx`; `max_ms > 0` | Alternate note-to-ms conversion; observed feeding `ctx+52` (`schedule_timer_a`). |
 
-### 4.1 Fail-Closed C Example
+### 5.1 Fail-Closed C Example
 
 ```c
-typedef int32_t (*sh_lfo_note_to_inc_fn)(uint8_t note_idx);
+#include <stdint.h>
 
-static int32_t safe_lfo_note_to_inc(void **ctx, int note_idx, int32_t fallback_inc) {
-    if (!ctx || !ctx[32]) return fallback_inc;       /* ctx+128 */
-    if (note_idx < 0 || note_idx > 23) return fallback_inc;
-    int32_t inc = ((sh_lfo_note_to_inc_fn)ctx[32])((uint8_t)note_idx);
-    return (inc > 0) ? inc : fallback_inc;
+typedef int32_t (*host_lfo_inc_fn)(uint8_t note_idx);
+
+static int32_t lookup_lfo_phase_inc(void **ctx, int note_idx, int32_t default_inc) {
+    if (!ctx || note_idx < 0 || note_idx > 23) return default_inc;
+
+    host_lfo_inc_fn note_to_inc = (host_lfo_inc_fn)ctx[32];  /* ctx+128 */
+    if (!note_to_inc) return default_inc;
+
+    int32_t step = note_to_inc((uint8_t)note_idx);
+    return (step > 0) ? step : default_inc;
 }
 ```
 
 ---
 
-## 5. Bypass, Trails, and Host Status Lifecycle (`STATIC-ONLY`)
+## 6. Bypass, Trails, and Host Status Lifecycle (`STATIC-ONLY`)
 
 > **CAUTION:** Timer cancellation on effect unload is unverified. A dangling
 > `ctx+52`/`ctx+56` callback pointer after unload crashes the DSP. Also keep
@@ -234,44 +255,29 @@ static int32_t safe_lfo_note_to_inc(void **ctx, int note_idx, int32_t fallback_i
 | `ctx+88` | 22 | `int is_slot_muted(void *param_obj)` | `_edit`, `_init` | Takes `instance[0]`; paired with `ctx+156()` to skip redundant click-mute ramps during tap edits. |
 | `ctx+156` | 39 | `uint32_t get_host_flags(void)` | `_edit`, `_init` | Zero-argument host status bitmask. Non-zero suppresses click-mute ramps during init; bit 2 (`& 4`) branches LFO sync. |
 
-### 5.1 Fail-Closed C Example (Guarded Pre-Delay Tap Update)
+### 6.1 Fail-Closed C Example (Checking Host Flags and Slot Mute)
 
 ```c
 #include <stdint.h>
 
-typedef uint32_t (*sh_get_host_flags_fn)(void);
-typedef int      (*sh_is_slot_muted_fn)(void *param_obj);
-typedef void     (*sh_ramp_fn)(float *dst, float target, float rate);
+typedef uint32_t (*host_flags_fn)(void);
+typedef int      (*host_muted_fn)(void *param_obj);
 
-static void safe_update_predelay_tap(void **instance, void **ctx,
-                                     float *mute_coeff, uint32_t *tap_slot,
-                                     uint32_t new_tap) {
-    if (!instance || !ctx || !mute_coeff || !tap_slot) return;
+static int should_mute_during_edit(void **instance, void **ctx) {
+    if (!instance || !ctx) return 0;
 
-    sh_get_host_flags_fn get_flags = (sh_get_host_flags_fn)ctx[39]; /* ctx+156 */
-    sh_is_slot_muted_fn  is_muted  = (sh_is_slot_muted_fn)ctx[22];  /* ctx+88  */
-    sh_ramp_fn           ramp      = (sh_ramp_fn)ctx[3];            /* ctx+12  */
+    host_flags_fn read_flags = (host_flags_fn)ctx[39];  /* ctx+156 */
+    host_muted_fn check_mute = (host_muted_fn)ctx[22];  /* ctx+88  */
+    if (!read_flags || !check_mute) return 0;
 
-    int need_mute_ramp = 0;
-    if (get_flags && is_muted && ramp) {
-        if (get_flags() == 0u && is_muted(instance[0]) == 0) {
-            need_mute_ramp = 1;
-        }
-    }
-
-    if (need_mute_ramp) {
-        ramp(mute_coeff, 0.0f, 705.6f);
-    }
-    *tap_slot = new_tap;
-    if (need_mute_ramp) {
-        ramp(mute_coeff, 1.0f, 705.6f);
-    }
+    /* Skip click-suppression mute during bulk load or when already muted. */
+    return (read_flags() == 0u) && (check_mute(instance[0]) == 0);
 }
 ```
 
 ---
 
-## 6. Secondary Audio Bus (`ctx+8`, `VERIFIED-HW`)
+## 7. Secondary Audio Bus (`ctx+8`, `VERIFIED-HW`)
 
 - **Offset:** `ctx+8` (word 2), type `float *` (`2 × 16`-sample stereo buffer,
   `64`-byte channel stride).
@@ -285,7 +291,7 @@ static void safe_update_predelay_tap(void **instance, void **ctx,
 
 ---
 
-## 7. RTOS Execution Model and UI Isolation
+## 8. RTOS Execution Model
 
 For TI SYS/BIOS preemption tiers, the end-to-end effect lifecycle, and
 Task-level timer dispatch (`ctx+52..80`), see
@@ -293,7 +299,7 @@ Task-level timer dispatch (`ctx+52..80`), see
 
 ---
 
-## 8. Hardware Validation Procedure (`STATIC-ONLY` → `VERIFIED-HW`)
+## 9. Hardware Validation Procedure (`STATIC-ONLY` → `VERIFIED-HW`)
 
 > **WARNING:** Complete every step in [../SAFETY.md](../SAFETY.md) before you
 > upload a probe effect.
