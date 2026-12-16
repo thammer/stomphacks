@@ -18,50 +18,6 @@
 
 ---
 
-## Sources and Provenance
-
-Every fact in this document comes from one of four sources:
-
-1. **Public Texas Instruments documentation** (architecture, RTOS rules, and ABI):
-   - [SYS/BIOS (TI-RTOS Kernel) User's Guide (SPRUEX3)](https://www.ti.com/lit/pdf/spruex3):
-     `Hwi`, `Swi`, `Task`, and `Idle` preemption tiers, stack models, and API
-     calling-context rules (Section 2).
-   - [TMS320C6745/TMS320C6747 DSP Datasheet (SPRS377)](https://www.ti.com/lit/pdf/sprs377)
-     and
-     [TMS320C6745/C6747 Technical Reference Manual (SPRUH91)](https://www.ti.com/lit/pdf/spruh91):
-     single-core C6745 architecture, ROM AIS bootloader, on-chip L1P/L1D/L2
-     memory, and EDMA3/McASP/SPI/I2C/USB/EMIFB peripherals (Sections 1 and 2.2).
-   - [The C6000 Embedded Application Binary Interface (SPRAB89)](https://www.ti.com/lit/pdf/sprab89)
-     and
-     [TMS320C6000 Optimizing C/C++ Compiler User's Guide (SPRUI04)](https://www.ti.com/lit/pdf/sprui04):
-     register calling conventions, `B14` Data Page pointer,
-     `--mem_model:data=far_aggregates`, RLE24 `.cinit` compression, and C6000
-     ELF dynamic linking (Sections 1, 2.2, and 3.3).
-   - [TMS320C674x DSP Cache User's Guide (SPRUG82)](https://www.ti.com/lit/pdf/sprug82):
-     L1D/L2 cache behavior and EDMA cache coherency rules (Sections 2.2 and 5).
-2. **Static analysis of the MS-70CDR+ firmware `1.20` updater image (`STATIC-ONLY`):**
-   We extracted the C6745 AIS boot image from the official MS-70CDR+ firmware
-   `1.20` updater and reconstructed its L2 SRAM and EMIFB SDRAM segments. We
-   inspected the static TI SYS/BIOS `Task`, `Swi`, and `Hwi` configuration
-   tables for task roles, stack sizes, and initial priorities (`pri = -1`,
-   `pri = 31`, `pri = 3`, and the `2 KB` timer-callback dispatch task). We also
-   inspected the `ctx+52..80` 9-slot × 8-channel timer dispatch path,
-   parameter-edit mutex locking, and slot-unload ELF reuse (no `_deinit` hook).
-3. **Static analysis of the 149 stock MS-70CDR+ `.ZD2` files (`STATIC-ONLY`):**
-   We read back all 149 stock `.ZD2` effects from an MS-70CDR+ with firmware
-   `1.20`. We inspected their embedded C6000 ELF `DATA` sections for `ctx`
-   service calls (`ctx+52`/`ctx+56` timers, `ctx+156` bulk patch-load flags,
-   and `w9` `GetString` display handlers).
-4. **Hardware testing on MS-70CDR+ firmware `1.20` (`VERIFIED-HW`):**
-   We tested clean-room DIY effects installed with `tools-pedal/pedal_diy.py`.
-   These tests confirmed USB-MIDI SysEx install, `FLST_SEQ.ZT2` registration,
-   unused-effect dormancy at boot, accepted DLE relocations, and `Dll_<Name>`
-   entry. They also confirmed the pre-init `Fx_*` window, `_init` and
-   chain-edit re-init, `2756.25 Hz` 16-sample stereo execution, `_edit`/`_onf`
-   execution while bypassed, and `coeff[3]` zeroing on tuner close.
-
----
-
 ## 1. TI Runtime Stack vs. Zoom Application Layer
 
 The MS-70CDR+ runs all software on one TMS320C6745 DSP under TI SYS/BIOS.
@@ -94,7 +50,7 @@ initial priorities below come from static analysis of MS-70CDR+ firmware `1.20`:
 > **NOTE:** Boot starts most tasks at `pri = -1` (inactive). The main
 > application task activates them at runtime.
 
-### 2.1 TI SYS/BIOS API Legality by Execution Context
+### 2.1 TI SYS/BIOS API Rules by Execution Context
 
 TI SYS/BIOS enforces strict calling-context rules across `Hwi`, `Swi`, and
 `Task` contexts ([SPRUEX3](https://www.ti.com/lit/pdf/spruex3)):
@@ -102,9 +58,9 @@ TI SYS/BIOS enforces strict calling-context rules across `Hwi`, `Swi`, and
 | Operation | Hwi | Swi (`Fx_*`) | Task (`_init`, `_onf`, `_edit`, timers) |
 |---|---|---|---|
 | `Semaphore_post`, `Event_post`, `Swi_post` | Allowed | Allowed | Allowed |
-| `Semaphore_pend` (timeout > 0), `Event_pend` | **Illegal** | **Illegal** | Allowed |
-| `Task_sleep`, `GateMutexPri_enter` | **Illegal** | **Illegal** | Allowed |
-| C-runtime heap / I/O library calls | **Illegal** | **Illegal** | Allowed |
+| `Semaphore_pend` (timeout > 0), `Event_pend` | **Not allowed** | **Not allowed** | Allowed |
+| `Task_sleep`, `GateMutexPri_enter` | **Not allowed** | **Not allowed** | Allowed |
+| C-runtime heap / I/O library calls | **Not allowed** | **Not allowed** | Allowed |
 
 > **CAUTION:** Do not call blocking SYS/BIOS APIs or C-runtime library APIs
 > from `Fx_*`. `Fx_*` runs in the audio Swi (tier 2). Blocking calls from a Swi
@@ -281,3 +237,47 @@ These items are `STATIC-ONLY`. Test them on hardware before you rely on them:
 
 - [ ] Runtime priorities assigned to each Task by the main application task.
 - [ ] Whether slot unload or chain edit cancels pending `ctx+52..80` timers.
+
+---
+
+## Sources and Provenance
+
+Every fact in this document comes from one of four sources:
+
+1. **Public Texas Instruments documentation** (architecture, RTOS rules, and ABI):
+   - [SYS/BIOS (TI-RTOS Kernel) User's Guide (SPRUEX3)](https://www.ti.com/lit/pdf/spruex3):
+     `Hwi`, `Swi`, `Task`, and `Idle` preemption tiers, stack models, and API
+     calling-context rules (Section 2).
+   - [TMS320C6745/TMS320C6747 DSP Datasheet (SPRS377)](https://www.ti.com/lit/pdf/sprs377)
+     and
+     [TMS320C6745/C6747 Technical Reference Manual (SPRUH91)](https://www.ti.com/lit/pdf/spruh91):
+     single-core C6745 architecture, ROM AIS bootloader, on-chip L1P/L1D/L2
+     memory, and EDMA3/McASP/SPI/I2C/USB/EMIFB peripherals (Sections 1 and 2.2).
+   - [The C6000 Embedded Application Binary Interface (SPRAB89)](https://www.ti.com/lit/pdf/sprab89)
+     and
+     [TMS320C6000 Optimizing C/C++ Compiler User's Guide (SPRUI04)](https://www.ti.com/lit/pdf/sprui04):
+     register calling conventions, `B14` Data Page pointer,
+     `--mem_model:data=far_aggregates`, RLE24 `.cinit` compression, and C6000
+     ELF dynamic linking (Sections 1, 2.2, and 3.3).
+   - [TMS320C674x DSP Cache User's Guide (SPRUG82)](https://www.ti.com/lit/pdf/sprug82):
+     L1D/L2 cache behavior and EDMA cache coherency rules (Sections 2.2 and 5).
+2. **Static analysis of the MS-70CDR+ firmware `1.20` updater image (`STATIC-ONLY`):**
+   We extracted the C6745 AIS boot image from the official MS-70CDR+ firmware
+   `1.20` updater and reconstructed its L2 SRAM and EMIFB SDRAM segments. We
+   inspected the static TI SYS/BIOS `Task`, `Swi`, and `Hwi` configuration
+   tables for task roles, stack sizes, and initial priorities (`pri = -1`,
+   `pri = 31`, `pri = 3`, and the `2 KB` timer-callback dispatch task). We also
+   inspected the `ctx+52..80` 9-slot × 8-channel timer dispatch path,
+   parameter-edit mutex locking, and slot-unload ELF reuse (no `_deinit` hook).
+3. **Static analysis of the 149 stock MS-70CDR+ `.ZD2` files (`STATIC-ONLY`):**
+   We read back all 149 stock `.ZD2` effects from an MS-70CDR+ with firmware
+   `1.20`. We inspected their embedded C6000 ELF `DATA` sections for `ctx`
+   service calls (`ctx+52`/`ctx+56` timers, `ctx+156` bulk patch-load flags,
+   and `w9` `GetString` display handlers).
+4. **Hardware testing on MS-70CDR+ firmware `1.20` (`VERIFIED-HW`):**
+   We tested clean-room DIY effects installed with `tools-pedal/pedal_diy.py`.
+   These tests confirmed USB-MIDI SysEx install, `FLST_SEQ.ZT2` registration,
+   unused-effect dormancy at boot, accepted DLE relocations, and `Dll_<Name>`
+   entry. They also confirmed the pre-init `Fx_*` window, `_init` and
+   chain-edit re-init, `2756.25 Hz` 16-sample stereo execution, `_edit`/`_onf`
+   execution while bypassed, and `coeff[3]` zeroing on tuner close.
