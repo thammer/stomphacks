@@ -103,7 +103,7 @@ pointers:
 | Slot | What it is |
 |---|---|
 | instance[0] | The host's parameter object (the thing get_param reads) |
-| instance[1] | The live coefficient table (float32) |
+| instance[1] | The live coefficient table (32-bit words: float32 by default, or int32 / Q31) |
 | instance[2] | Your per-instance state, state_bytes of it, zeroed at init |
 | instance[3] | A pointer to the descriptor of the instance[3] buffer (below) |
 
@@ -220,8 +220,9 @@ if (st->clear_pos < RING_WORDS) {
 
 ## Coefficients
 
-The coefficient table (instance[1]) is where your knob values arrive as float32,
-one per slot. Three slots are not yours:
+The coefficient table (instance[1]) is an array of 32-bit words where your
+knob values arrive, one per slot (float32 by default, or int32 / Q31 when your
+edit handler stores integers). Three slots are not yours:
 
 * coeff[0] and coeff[1] are the firmware's bypass crossfade pair. The on/off
   handler ramps them (see Bypass below), and anything you park in coeff[1] gets
@@ -261,6 +262,9 @@ write a handler by hand.
 |---|---|---|
 | ctx+12 (word 3) | ramp(dest, target, rate) | Register a host-driven fade ramp on one float. The on/off handler uses it at rate 705.6 for the bypass crossfade. Confirmed on hardware. |
 | ctx+16 (word 4) | smooth(dest, target, rate) | Host-side parameter smoothing, the stock VOL/Bal glide. Confirmed on hardware, with the caveat below. |
+| ctx+20 (word 5) | ramp_i32(dest, target, rate) | Signed 32-bit / Q31 fixed-point counterpart of `ramp`. |
+| ctx+24 (word 6) | smooth_i32(dest, target, rate) | Signed 32-bit / Q31 fixed-point counterpart of `smooth` (stock rate `0x003deb7d`). Confirmed on hardware (MS-70CDR+ firmware `1.20`). |
+| ctx+136 (word 34) | note_to_ms(note_idx, max_ms) | Return the integer duration in ms (`1..max_ms`) for a rhythmic note division at the pedal's global BPM. Confirmed on hardware (MS-70CDR+ firmware `1.20`). |
 | ctx+160 (word 40) | get_param(obj, index) | Return the current UI value of parameter-table entry index. First argument is instance[0]. Confirmed on hardware. |
 | ctx+172 (word 43) | memcpy(dst, src, nbytes) | init uses it to copy the effect's ROM coefficient defaults into the live table. Confirmed on hardware. |
 | ctx+176 (word 44) | memset(dst, val, nbytes) | init uses it to zero the per-instance state area. Confirmed on hardware. |
@@ -330,6 +334,54 @@ each one is there because its absence crashed a real pedal. Read
 [../SAFETY.md](../SAFETY.md) before you put any DIY effect on hardware, and
 install and audition it with the safe wrapper described in
 [tools-pedal/README.md](../tools-pedal/README.md).
+
+## Edit handler execution model
+
+Knob state and DSP coefficients live in two separate tables. `instance[0]`
+holds each knob's live integer click (`0..max`, initialized from the param
+table's `default` word) and is read via `ctx+160` (`get_param`) from the edit
+handlers (and entry 0's on/off handler) — never from the audio function.
+Parameters reach the audio function through the live coefficient table
+(`instance[1]`, 16 words).
+
+At effect load and on every chain edit, `init` copies the ROM coefficient
+defaults into `instance[1]` via `ctx+172` (`memcpy`) and then invokes each edit
+handler to translate `instance[0]`'s current click into `instance[1]`. Edit
+handlers run in a control task on a task stack, not in the audio interrupt; the
+audio function (`Fx_*`) can preempt an edit handler at any instruction
+(including between `init`'s `memcpy` and edit-handler calls). Each single
+32-bit store to `instance[1]` is atomic, but writes across multiple slots are
+not atomic — keep every coefficient word valid on its own for the audio
+function, and keep each ROM default word in the same representation (`float32`
+or `int32`) that the edit handler and audio function expect.
+
+## BPM sync note indices (ctx+136)
+
+Set bit `0x20` in parameter-table words 12 and 13 so the firmware calls the
+edit handler when global BPM changes. Inside the edit handler, `ctx+136`
+(`note_to_ms(note_idx, max_ms)`) returns the note duration in milliseconds
+(`1..max_ms`, confirmed on MS-70CDR+ firmware `1.20`).
+
+`ctx+136` starts at index `0` = `1/16`:
+
+| note_idx | Division | Stock delay LCD bytes | Quarter-note multiple |
+|---|---|---|---|
+| 0 | 1/16 | 0x17 | 0.25x |
+| 1 | 1/8T | 0x19 ' ' '3' | 0.333x |
+| 2 | 1/16. | 0x17 '.' | 0.375x |
+| 3 | 1/8 | 0x18 | 0.5x |
+| 4 | 1/4T | 0x1a ' ' '3' | 0.667x |
+| 5 | 1/8. | 0x18 '.' | 0.75x |
+| 6 | 1/4 | 0x19 | 1.0x |
+| 7 | 1/4. | 0x19 '.' | 1.5x |
+| 8 | 1/4 x2 (1/2) | 0x19 'x' '2' | 2.0x |
+| 9..22 | 1/4 x3 .. 1/4 x16 | 0x19 'x' '3' .. '16' | 3.0x .. 16.0x |
+
+The LCD font also includes single-byte glyphs `0x16` (`1/32`) and `0x1a`
+(`1/2`). `1/32` has no `ctx+136` index; divide `note_idx = 0` (`1/16`) by `2`.
+
+Before you use `ctx+136`, make sure the pointer is not `NULL` and the return
+value is in `1..max_ms`. If not, fail closed.
 
 ## Needs investigating
 

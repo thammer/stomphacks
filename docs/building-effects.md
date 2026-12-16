@@ -233,6 +233,10 @@ The less common keys:
 | Key | What it does |
 |---|---|
 | values: ["A", "B"] | (on a param) Makes the knob a selector: the pedal renders these labels instead of an integer. 5 chars or less displays fully. The wfsplit/wfswap/wfmerge manifests show it in use. |
+| coeff_type: "int32" | (on a param) Store `coeff[slot]` and ROM `_Coe[slot]` as a 32-bit integer (`"float32"` is the default). Without a custom C edit handler, the generated handler writes the raw knob click (`0..max`) directly — or routes it through `smooth_i32` / `ramp_i32` (`ctx[6]` / `ctx[5]`) when `"smooth"` is set. With a custom C edit handler (e.g. Q31 fixed-point + `sh_smooth_i32`), `_Coe[slot]` is initialized to `default` as an `int32` instead of `float32` bits. Mutually exclusive with `curve`. |
+| bpm_sync: true | (on a param) Sets bit `0x20` on the parameter entry so the firmware re-invokes its edit handler whenever the pedal's global BPM changes (use with `sh_note_to_ms`). |
+| time: {...} | (on a param) Millisecond LCD display (`{"min_ms", "max_ms", "notes"?}`): clicks `0..(max_ms - min_ms)` render as decimal ms (`0..9999`); when `"bpm_sync": true` is also set, clicks above render Zoom LCD note glyphs. Derives `max` automatically. |
+| rate: {...} | (on a param) Hertz LCD display (`{"min_dhz", "max_dhz", "step_dhz"?, "notes"?}`): clicks render tenths of Hz (`0.0..99.9`); when `"bpm_sync": true` is also set, clicks above render Zoom LCD note glyphs. Derives `max` automatically. |
 | kernel_section: "text" | Put the kernel in .text instead of the 1472-byte .audio section. For big kernels. Stock-precedented: the big stock reverbs run entirely from .text. Budget 24 KB, which keeps the code below the .audio section at 0x7800 (30,720 bytes) even with ten knobs, the most the build takes. |
 | allow_stack: true | Let the kernel use the stack and callee-saved registers. Stock-precedented. Calls are still banned, and this needs opt_for_space: null, because any -ms level makes the compiler CALL a save helper. |
 | opt_for_space: 3 | The default. Plain -O2 (null) unrolls hard, and a kernel can quintuple in size and blow the .audio budget. |
@@ -362,18 +366,106 @@ rather than bypasses something: the validation build was a bus merger whose
 footswitch picks between two effect groups, so UNLATCH gives
 hold-one-group, release-for-the-other switching.
 
+## Custom C edit handlers
+
+When the user turns a knob — and when the effect loads — an edit handler
+translates the knob's integer value (`0..max`) into `coeff[slot]`, which your
+audio kernel reads from `instance[1]`. By default, integer parameter values are
+scaled linearly to floats (`0.0..1.0`).
+
+To use a non-linear curve or update multiple coefficient slots, define
+`SH_EDIT_<NAME>` in your `.c` file — no manifest key is required:
+
+```c
+void SH_EDIT_TONE(int click, float *coeff, void **ctx, int slot) {
+    (void)ctx;
+    float x = (float)click * 0.01f;
+    coeff[slot] = 0.055f + 0.72f * (x * x);
+}
+```
+
+* Define `SH_EDIT_<NAME>` with external linkage (not `static`). It is mutually
+  exclusive with `handler_asm`, `curve`, and `smooth` on the same parameter.
+* Use `SH_BIND_EDIT(SH_EDIT_<NAME>, my_helper)` to bind multiple knobs to one
+  shared `static` function (see [edit-handler-examples.md](edit-handler-examples.md)).
+* `sh_params.h` provides `sh_ramp_f32`, `sh_smooth_f32`, `sh_ramp_i32`, and
+  `sh_smooth_i32` wrappers around the host ramp/smoothing services (falling
+  back to a direct write when `ctx` or the service pointer is `NULL`).
+* Set `"coeff_type": "int32"` on a parameter in `manifest.json` if its slot
+  holds an `int32_t` (for example, a raw selector index or Q31 value) so the
+  built-in handler stores the raw integer (or routes it through
+  `smooth_i32` / `ramp_i32` when `"smooth"` is set) and `_Coe[slot]` starts as
+  an integer rather than `float32` bits.
+
+See [edit-handler-examples.md](edit-handler-examples.md) for patterns (clean
+blend, drive taper, LFO rate, host smoothing, BPM-synced delay) and
+[zd2-abi.md](zd2-abi.md#edit-handler-execution-model) for the
+`instance[0]`/`_Coe` lifecycle and preemption rules.
+
+## Millisecond and Hertz display (`time` and `rate`)
+
+By default, the pedal displays a knob's raw click count (`0..max`). For delay
+times and LFO speeds, players expect real units — milliseconds or tenths of
+Hertz — on the LCD instead of arbitrary integers:
+
+* **`time`** (`{"min_ms", "max_ms"}` in `0..9999`): renders clicks
+  `0..(max_ms - min_ms)` as decimal milliseconds (`"20"`..`"1000"`).
+* **`rate`** (`{"min_dhz", "max_dhz", "step_dhz"?}` in `0..999` tenths of Hz,
+  with `step_dhz >= 1` dividing `max_dhz - min_dhz`): renders clicks as
+  `"0.0"`..`"99.9"` Hz.
+
+Both keys derive `max` automatically (omit `max` on the parameter) and are
+mutually exclusive with `values` and `curve` (and with `smooth` when
+`"bpm_sync": true` is also set). On their own, they display only the numeric
+range.
+
+## BPM sync (`bpm_sync`)
+
+Delays, tremolos, phasers, and other time-based effects often need to lock to
+the pedal's global tempo (tap tempo or MIDI clock) — and let the player dial in
+either a free time/rate or a musical note division (`1/16`, `1/8.`, `1/4`) on
+one knob, just like stock Zoom effects:
+
+* Set `"bpm_sync": true` on a parameter in `manifest.json` so the pedal
+  re-invokes its C edit handler whenever global BPM changes (in addition to
+  knob turns).
+* Inside `SH_EDIT_<NAME>`, call `sh_note_to_ms(ctx, note_idx, max_ms)`
+  (provided by `sh_params.h`) to convert a note division at the current tempo
+  into milliseconds (`1..max_ms`, or `0` if unavailable). Note that while the
+  LCD has a `1/32` glyph (used as slot 0 in `rate`'s defaults), `sh_note_to_ms`
+  starts `note_idx = 0` at `1/16` — to get a `1/32` duration, query `1/16`
+  (`note_idx = 0`) and divide by 2.
+* When `"bpm_sync": true` is paired with `time` or `rate`, rhythmic note glyphs
+  are appended above the numeric range — defaulting to `["1/16", "1/8T",
+  "1/16.", "1/8", "1/4T", "1/8.", "1/4", "1/4."]` for `time` (matching
+  `sh_note_to_ms` indices `0..7`) and `["1/32", "1/16", "1/8T", "1/16.", "1/8",
+  "1/4T", "1/8.", "1/4", "1/4.", "1/2"]` for `rate`. Pass an optional `"notes"`
+  list inside `time` or `rate` to override the defaults (`"notes"` is rejected
+  unless `"bpm_sync": true` is set).
+
+See [edit-handler-examples.md](edit-handler-examples.md#7-bpm-synced-delay-time-time-and-bpm_sync)
+for a complete `SH_EDIT_TIME` example, and
+[zd2-abi.md](zd2-abi.md#bpm-sync-note-indices-ctx136) for the `ctx+136`
+note-index and LCD glyph table.
+
 ## The kernel
 
 The generated `build/sh_params.h` defines the macros.
 
 * Signature: `void SH_AUDIO_FN(void **instance, void **ctx)`, called once per
   audio block.
-* The effect bus is `(float *)ctx[1]`, processed IN PLACE: 16 frames of channel
-  A at [0..15], channel B at [16..31] (`SH_CH_B_OFFSET`). 44.1 kHz, float32.
-* Knob values arrive as floats 0..1 (knob/max) in `coeff[SH_PARAM_<NAME>]`. The
-  exception is a `"curve": "stock_vol"` knob, where the coefficient IS the
-  curved amplitude, 0..1.5.
-* `coeff[SH_COEFF_BYPASS]` is the firmware's bypass crossfade, ramping 0..1.
+* The effect bus is `(float *)ctx[1]` (`SH_CTX_EFF`), processed IN PLACE: 16
+  frames of channel A at [0..15], channel B at [16..31] (`SH_CH_B_OFFSET`).
+  44.1 kHz, float32.
+* Knob values live in `instance[1]` at `SH_PARAM_<NAME>`:
+  * For default `"coeff_type": "float32"` knobs, read `const float *coef =
+    (const float *)instance[1]` (`0..1` = `knob/max`, `0..1.5` amplitude for
+    `"curve": "stock_vol"`, or whatever `float` a custom `SH_EDIT_<NAME>`
+    handler writes; see [Custom C edit handlers](#custom-c-edit-handlers)).
+  * For `"coeff_type": "int32"` knobs, read `const int32_t *icoef = (const
+    int32_t *)instance[1]` (raw `0..max` clicks by default, or whatever
+    `int32_t` / Q31 value a custom `SH_EDIT_<NAME>` handler writes).
+* `coef[SH_COEFF_BYPASS]` is the firmware's bypass crossfade, ramping `0..1`.
   Mix `dry * (1 - fade) + wet * fade` and bypass is exact and click-free.
 * Per-instance state lives at `instance[2]`, `state_bytes` of it, zeroed at
   init.
