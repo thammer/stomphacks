@@ -362,6 +362,16 @@ rather than bypasses something: the validation build was a bus merger whose
 footswitch picks between two effect groups, so UNLATCH gives
 hold-one-group, release-for-the-other switching.
 
+## External SDRAM delay buffers
+
+Delay lines, reverbs, pitch shifters, and loopers use the `705,600`-byte
+external SDRAM buffer at `instance[3]` instead of `instance[2]`. Follow the
+descriptor validation, sliced-clear, and float-only rules in
+[zd2-abi.md](zd2-abi.md#the-instance3-buffer), and see
+[c6745-memory-hierarchy.md](c6745-memory-hierarchy.md) for C6745 L1D/L2/EMIFB
+cache behavior and `+64`-byte stride padding to avoid cache-set thrashing in
+multi-line buffers.
+
 ## The kernel
 
 The generated `build/sh_params.h` defines the macros.
@@ -377,6 +387,9 @@ The generated `build/sh_params.h` defines the macros.
   Mix `dry * (1 - fade) + wet * fade` and bypass is exact and click-free.
 * Per-instance state lives at `instance[2]`, `state_bytes` of it, zeroed at
   init.
+* Large delay/reverb buffers live in external SDRAM at `instance[3]` (see
+  [zd2-abi.md](zd2-abi.md#the-instance3-buffer) and
+  [c6745-memory-hierarchy.md](c6745-memory-hierarchy.md)).
 
 Your kernel touches the effect bus and nothing else. Other context slots exist,
 and some of them are live firmware state that will freeze the pedal if you

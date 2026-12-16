@@ -107,9 +107,13 @@ pointers:
 | instance[2] | Your per-instance state, state_bytes of it, zeroed at init |
 | instance[3] | A pointer to the descriptor of the instance[3] buffer (below) |
 
-No stock blob declares how big the state area is. The observed safe floor is 192
-bytes: one stock effect zeroes 644, so the real grant is probably larger, but
-192 is what is proven. Keep all your mutable per-instance state in instance[2].
+No stock blob declares the size of the state area. On the MS-70CDR+ (firmware
+1.20, static analysis), the firmware allocates 672 bytes (168 32-bit words) per
+slot in on-chip L1D SRAM for `instance[2]`. The firmware clears all 672 bytes on
+slot reset and reserves no bytes inside this region. Writing past byte 671
+overwrites adjacent slot state or firmware data. The 672-byte size is not yet
+verified on the MS-50G+, MS-60B+, MS-80IR+, or MS-200D+. The hardware-proven
+floor remains 192 bytes. Keep all mutable per-instance state in `instance[2]`.
 
 ## The instance[3] buffer
 
@@ -139,6 +143,10 @@ left each other's echoes untouched.
 The memory is not cleared for you. The stock delay, chorus and reverb code
 read for this never clears it, in init or anywhere else, and what one effect
 leaves in the memory is still there when a later instance gets it.
+
+For TMS320C6745 L1D/L2/EMIFB SDRAM cache behavior and cache-friendly access
+patterns for `instance[3]` buffers, see
+[c6745-memory-hierarchy.md](c6745-memory-hierarchy.md).
 
 ### The rules
 
@@ -336,7 +344,8 @@ install and audition it with the safe wrapper described in
 * Three fields that most stock effects write into the entry struct. Their meaning
   is unknown. They are proven NOT to size the instance[3] buffer, and they are not a
   function of the table sizes.
-* The real size of the state grant above the proven 192-byte floor.
+* Hardware verification of the 672-byte `instance[2]` state size on the MS-70CDR+
+  and measurement on the MS-50G+, MS-60B+, MS-80IR+, and MS-200D+.
 * The size of the instance[3] buffer on the MS-60B+, MS-80IR+ and MS-200D+.
 * Writable data sections (.fardata, .far) are accepted by the loader, but the
   per-instance semantics are unknown; two chain instances of one effect might
