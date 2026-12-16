@@ -46,8 +46,9 @@
 |---|---:|---|---|---|
 | `ctx+12` | 3 | `ramp(float *dst, float target, float rate)` | `_onf`, `_edit` | `VERIFIED-HW` |
 | `ctx+16` | 4 | `smooth(float *dst, float target, float rate)` | `_edit` | `VERIFIED-HW` |
+| `ctx+24` | 6 | `smooth_i32(int32_t *dst, int32_t target, int32_t rate)` | `_edit` | `VERIFIED-HW` |
 | `ctx+28..32` | 7..8 | `float **ramp_dst`, `float *ramp_buf` (`64` B) | Audio (`Fx_*`) | `VERIFIED-HW` |
-| `ctx+36..40` | 9..10 | `int32_t **lfo_ramp_dst`, `int32_t *lfo_ramp_buf` (`64` B) | Audio (`Fx_*`) | `STATIC-ONLY` |
+| `ctx+36..40` | 9..10 | `int32_t **lfo_ramp_dst`, `int32_t *lfo_ramp_buf` (`64` B) | Audio (`Fx_*`) | `VERIFIED-HW` |
 | `ctx+136` | 34 | `int note_to_ms(int note_idx, int max_ms)` | `_edit` (BPM-synced param) | `VERIFIED-HW` |
 | `ctx+160` | 40 | `int get_param(void *param_obj, int idx)` | `_init`, `_onf`, `_edit` | `VERIFIED-HW` |
 | `ctx+172` | 43 | `void *memcpy(void *dst, const void *src, uint32_t n)` | `_init` | `VERIFIED-HW` |
@@ -338,6 +339,7 @@ Every fact in this document comes from one of four sources:
    the `ctx+52..80` timer-callback dispatch task.
 4. **Hardware testing on MS-70CDR+ firmware `1.20` (`VERIFIED-HW`):**
    We verified `ctx[0..2]` (audio buses), `ctx[3..4]` (`ramp`/`smooth`),
-   `ctx[34]` (`note_to_ms`), `ctx[40]` (`get_param`), and `ctx[43..44]`
-   (`memcpy`/`memset`) in clean-room DIY builds installed with
+   `ctx[6]` (`smooth_i32`), `ctx[7..10]` (per-sample float32 and Q31 ramp
+   playback buffers), `ctx[34]` (`note_to_ms`), `ctx[40]` (`get_param`), and
+   `ctx[43..44]` (`memcpy`/`memset`) in clean-room DIY builds installed with
    `tools-pedal/pedal_diy.py`.

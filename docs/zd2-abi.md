@@ -262,11 +262,11 @@ write a handler by hand.
 | ctx+12 (word 3) | ramp(dest, target, rate) | Register a host-driven fade ramp on one float. The on/off handler uses it at rate 705.6 for the bypass crossfade. Confirmed on hardware. |
 | ctx+16 (word 4) | smooth(dest, target, rate) | Host-side float32 parameter smoothing, the stock VOL/Bal glide. Confirmed on hardware; see per-sample playback below. |
 | ctx+20 (word 5) | ramp_i32(dest, target, rate) | Q31 fixed-point equivalent of `ramp` (e.g. rate `705`), used by stock LFO/modulation edit handlers. |
-| ctx+24 (word 6) | smooth_i32(dest, target, rate) | Q31 fixed-point equivalent of `smooth` (e.g. rate `0x003deb7d`), used by stock LFO/modulation edit handlers. |
+| ctx+24 (word 6) | smooth_i32(dest, target, rate) | Q31 fixed-point equivalent of `smooth` (e.g. rate `0x003deb7d`), used by LFO/modulation edit handlers. Confirmed on hardware (MS-70CDR+ 1.20). |
 | ctx+28 (word 7) | float **ramp_dst | Per-sample float32 ramp target pointer (`*ctx[7]` points to the ramping `coeff[slot]`, or a harmless sink word when idle). Paired with `ctx[8]`; read by 138 of 149 stock effects. |
 | ctx+32 (word 8) | float *ramp_buf | 16-word (`64 B`) per-sample float32 ramp values for the current block (reads zeros when no ramp is active; adjacent live firmware state begins at `+64`, never write past `+64`). |
-| ctx+36 (word 9) | int32_t **lfo_ramp_dst | Per-sample Q31 fixed-point ramp target pointer (`*ctx[9]`), driven by `ctx[5]`/`ctx[6]`. Paired with `ctx[10]`; read by 39 of 149 stock effects (LFO/modulation effects). |
-| ctx+40 (word 10) | int32_t *lfo_ramp_buf | 16-word (`64 B`) per-sample Q31 ramp values for the current block, streamed inside the 16-sample LFO loop of modulation effects (`AUTOPN_C`, `CHORUS_C`, `PHASER_C`, `STONEPHA`, `DUOTREM`, etc.). |
+| ctx+36 (word 9) | int32_t **lfo_ramp_dst | Per-sample Q31 fixed-point ramp target pointer (`*ctx[9]`), driven by `ctx[5]`/`ctx[6]`. Paired with `ctx[10]`; read by 39 of 149 stock effects. Confirmed on hardware (MS-70CDR+ 1.20). |
+| ctx+40 (word 10) | int32_t *lfo_ramp_buf | 16-word (`64 B`) per-sample Q31 ramp values for the current block, streamed inside the 16-sample LFO loop of modulation effects (`AUTOPN_C`, `CHORUS_C`, `PHASER_C`, `STONEPHA`, `DUOTREM`, etc.). Confirmed on hardware (MS-70CDR+ 1.20). |
 | ctx+136 (word 34) | note_to_ms(note_idx, max_ms) | Return the integer duration in ms for a note division at the pedal's global BPM, clamped to max_ms (e.g. note_idx = 6 is a 1/4 note). Confirmed on hardware (MS-70CDR+ 1.20). |
 | ctx+160 (word 40) | get_param(obj, index) | Return the current UI value of parameter-table entry index. First argument is instance[0]. Confirmed on hardware. |
 | ctx+172 (word 43) | memcpy(dst, src, nbytes) | init uses it to copy the effect's ROM coefficient defaults into the live table. Confirmed on hardware. |
