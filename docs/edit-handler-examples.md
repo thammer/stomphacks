@@ -12,6 +12,7 @@ ZD2 effects. Each example follows the ABI in
 4. [One helper for two knobs (`SH_BIND_EDIT`)](#4-one-helper-for-two-knobs-sh_bind_edit)
 5. [Integer LFO rate (`coeff_type: "int32"`)](#5-integer-lfo-rate-coeff_type-int32)
 6. [Host smoothing (`sh_smooth_f32` and `sh_ramp_f32`)](#6-host-smoothing-sh_smooth_f32-and-sh_ramp_f32)
+7. [BPM-synced delay time (`time` and `bpm_sync`)](#7-bpm-synced-delay-time-time-and-bpm_sync)
 
 ---
 
@@ -171,3 +172,64 @@ channel (`ctx[9..10]`) per effect. Per-sample playback requires copying
 coefficient updates once per 16-sample block. To smooth more than one slot or
 knob at the same time, smooth each target in `instance[2]` as shown in
 Example 1.
+
+---
+
+## 7. BPM-synced delay time (`time` and `bpm_sync`)
+
+Declare a delay `Time` parameter with `time` and `"bpm_sync": true` in
+`manifest.json`. The pedal renders clicks `0..980` as `20..1000` ms and clicks
+above `980` as rhythmic note glyphs. The firmware calls `SH_EDIT_TIME` when the
+knob moves and when global BPM changes:
+
+```json
+{
+  "name": "Time",
+  "default": 300,
+  "bpm_sync": true,
+  "time": { "min_ms": 20, "max_ms": 1000 }
+}
+```
+
+```c
+void SH_EDIT_TIME(int click, float *coeff, void **ctx, int slot) {
+    const int min_ms = 20;
+    const int max_ms = 1000;
+    const int ms_max_click = max_ms - min_ms;
+    int ms;
+
+    if (click <= ms_max_click) {
+        ms = min_ms + click;
+    } else {
+        int note_idx = click - ms_max_click - 1;
+        ms = sh_note_to_ms(ctx, note_idx, max_ms);
+        if (ms <= 0) ms = 500;  /* fallback if host BPM service is unavailable */
+    }
+    coeff[slot] = (float)ms * (SH_SAMPLE_RATE * 0.001f);  /* delay in samples */
+}
+```
+
+In `SH_AUDIO_FN`, keep `delay_samples` in your per-instance state struct
+(`instance[2]`). Because `init` zeros `instance[2]`, seed `st->delay_samples`
+on the first block so the delay does not sweep up from `0`, then smooth per
+sample so knob turns and BPM changes do not click:
+
+```c
+typedef struct {
+    float delay_samples;
+    /* ring-buffer write index and other delay state ... */
+} delay_state_t;
+
+/* Inside SH_AUDIO_FN(void **instance, void **ctx): */
+const float   *coef = (const float *)instance[1];
+delay_state_t *st   = (delay_state_t *)instance[2];
+float target_samples = coef[SH_PARAM_TIME];
+
+if (st->delay_samples <= 0.0f) {
+    st->delay_samples = target_samples;  /* start at target after init */
+}
+for (int i = 0; i < SH_BLOCK_FRAMES; i++) {
+    st->delay_samples += (target_samples - st->delay_samples) * 0.001f;
+    /* clamp st->delay_samples to [1.0f, max_samples] before reading the buffer */
+}
+```

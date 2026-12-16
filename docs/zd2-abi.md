@@ -264,6 +264,7 @@ write a handler by hand.
 | ctx+16 (word 4) | smooth(dest, target, rate) | Host-side parameter smoothing, the stock VOL/Bal glide. Confirmed on hardware, with the caveat below. |
 | ctx+20 (word 5) | ramp_i32(dest, target, rate) | Signed 32-bit / Q31 fixed-point counterpart of `ramp`. |
 | ctx+24 (word 6) | smooth_i32(dest, target, rate) | Signed 32-bit / Q31 fixed-point counterpart of `smooth` (stock rate `0x003deb7d`). Confirmed on hardware (MS-70CDR+ firmware `1.20`). |
+| ctx+136 (word 34) | note_to_ms(note_idx, max_ms) | Return the integer duration in ms (`1..max_ms`) for a rhythmic note division at the pedal's global BPM. Confirmed on hardware (MS-70CDR+ firmware `1.20`). |
 | ctx+160 (word 40) | get_param(obj, index) | Return the current UI value of parameter-table entry index. First argument is instance[0]. Confirmed on hardware. |
 | ctx+172 (word 43) | memcpy(dst, src, nbytes) | init uses it to copy the effect's ROM coefficient defaults into the live table. Confirmed on hardware. |
 | ctx+176 (word 44) | memset(dst, val, nbytes) | init uses it to zero the per-instance state area. Confirmed on hardware. |
@@ -353,6 +354,34 @@ audio function (`Fx_*`) can preempt an edit handler at any instruction
 not atomic — keep every coefficient word valid on its own for the audio
 function, and keep each ROM default word in the same representation (`float32`
 or `int32`) that the edit handler and audio function expect.
+
+## BPM sync note indices (ctx+136)
+
+Set bit `0x20` in parameter-table words 12 and 13 so the firmware calls the
+edit handler when global BPM changes. Inside the edit handler, `ctx+136`
+(`note_to_ms(note_idx, max_ms)`) returns the note duration in milliseconds
+(`1..max_ms`, confirmed on MS-70CDR+ firmware `1.20`).
+
+`ctx+136` starts at index `0` = `1/16`:
+
+| note_idx | Division | Stock delay LCD bytes | Quarter-note multiple |
+|---|---|---|---|
+| 0 | 1/16 | 0x17 | 0.25x |
+| 1 | 1/8T | 0x19 ' ' '3' | 0.333x |
+| 2 | 1/16. | 0x17 '.' | 0.375x |
+| 3 | 1/8 | 0x18 | 0.5x |
+| 4 | 1/4T | 0x1a ' ' '3' | 0.667x |
+| 5 | 1/8. | 0x18 '.' | 0.75x |
+| 6 | 1/4 | 0x19 | 1.0x |
+| 7 | 1/4. | 0x19 '.' | 1.5x |
+| 8 | 1/4 x2 (1/2) | 0x19 'x' '2' | 2.0x |
+| 9..22 | 1/4 x3 .. 1/4 x16 | 0x19 'x' '3' .. '16' | 3.0x .. 16.0x |
+
+The LCD font also includes single-byte glyphs `0x16` (`1/32`) and `0x1a`
+(`1/2`). `1/32` has no `ctx+136` index; divide `note_idx = 0` (`1/16`) by `2`.
+
+Before you use `ctx+136`, make sure the pointer is not `NULL` and the return
+value is in `1..max_ms`. If not, fail closed.
 
 ## Needs investigating
 

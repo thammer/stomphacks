@@ -224,6 +224,206 @@ Aw_P{k}_str:
            BNOP.S2       B3,5              ; return
 """
 
+SYNC_STR_TEMPLATE = """
+; --- generated dual {unit}/note value-display fn: param '{pname}' (index {k}), w9 -> here
+;     click 0..{num_max_click} -> {range_desc} (via {helper})
+;     click {note_start}..{vmax} -> {labels} (from Aw_P{k}_tab)
+\t.def Aw_P{k}_str
+Aw_P{k}_str:
+           MVK.S1        {num_max_click},A0 ; A0 = last {unit} click
+           CMPGTU.L1     A4,A0,A1          ; A1 = (click > num_max_click)
+   [ A1]   BNOP.S1       Aw_P{k}_str_note,5
+{scale_step}           MVK.S1        {min_val},A0
+           BNOP.S1       {helper},4        ; tail-call {helper}(val, B4) -> B3
+           ADD.L1        A4,A0,A4          ; A4 = {min_val}..{max_val}
+Aw_P{k}_str_note:
+           SUB.L1        A4,A0,A4
+           SUB.L1        A4,1,A4           ; note_idx = click - num_max_click - 1
+           MVK.S1        {n_notes_max},A0  ; last valid note_idx
+           CMPGTU.L1     A4,A0,A1
+           MVKL.S2       Aw_P{k}_tab,B5
+           MVKH.S2       Aw_P{k}_tab,B5
+   [ A1]   MV.L1         A0,A4             ; clamp out-of-range
+           SHL.S1        A4,{shift},A4     ; note_idx * {stride}
+           ADD.L2X       A4,B5,B5
+           LDW.D2T1      *+B5[0],A5
+           LDW.D2T1      *+B5[1],A7
+           NOP           5
+           STW.D2T1      A5,*+B4[0]
+           STW.D2T1      A7,*+B4[1]
+           BNOP.S2       B3,5              ; return
+"""
+
+SYNC_NUMERIC_STR_TEMPLATE = """
+; --- generated {unit} value-display fn (no bpm_sync notes): param '{pname}' (index {k}), w9 -> here
+;     click 0..{num_max_click} -> {range_desc} (via {helper})
+\t.def Aw_P{k}_str
+Aw_P{k}_str:
+           MVK.S1        {num_max_click},A0 ; A0 = last valid {unit} click
+           CMPGTU.L1     A4,A0,A1
+   [ A1]   MV.L1         A0,A4             ; clamp out-of-range
+{scale_step}           MVK.S1        {min_val},A0
+           BNOP.S1       {helper},4        ; tail-call {helper}(val, B4) -> B3
+           ADD.L1        A4,A0,A4          ; A4 = {min_val}..{max_val}
+"""
+
+_SYNC_SPECS = {
+    "time": {
+        "unit": "ms",
+        "min_key": "min_ms",
+        "max_key": "max_ms",
+        "step_key": None,
+        "limit": 9999,
+        "helper": "Aw_itoa4",
+        "default_notes": ["1/16", "1/8T", "1/16.", "1/8", "1/4T", "1/8.", "1/4", "1/4."],
+    },
+    "rate": {
+        "unit": "Hz",
+        "min_key": "min_dhz",
+        "max_key": "max_dhz",
+        "step_key": "step_dhz",
+        "limit": 999,
+        "helper": "Aw_itoa_dhz",
+        "default_notes": [
+            "1/32", "1/16", "1/8T", "1/16.", "1/8",
+            "1/4T", "1/8.", "1/4", "1/4.", "1/2",
+        ],
+    },
+}
+
+
+def _is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def param_sync_cfg(p: dict) -> Optional[dict]:
+    """Normalized descriptor for a time or rate display param, or None."""
+    for kind, spec in _SYNC_SPECS.items():
+        raw = p.get(kind)
+        if not raw:
+            continue
+        lo = int(raw[spec["min_key"]])
+        hi = int(raw[spec["max_key"]])
+        step = int(raw.get(spec["step_key"], 1)) if spec["step_key"] else 1
+        range_desc = (
+            f"{lo}..{hi}ms" if kind == "time"
+            else f"{lo / 10:.1f}..{hi / 10:.1f}Hz"
+        )
+        return {
+            "kind": kind,
+            "unit": spec["unit"],
+            "min_val": lo,
+            "max_val": hi,
+            "step": step,
+            "num_max_click": (hi - lo) // step,
+            "helper": spec["helper"],
+            "notes": raw["notes"],
+            "range_desc": range_desc,
+        }
+    return None
+
+
+def param_has_display_fn(p: dict) -> bool:
+    """True if this param emits a w9 Aw_P<k>_str display function."""
+    return bool(p.get("values") or param_sync_cfg(p))
+
+
+def param_display_labels(p: dict) -> Optional[list]:
+    """Table labels for a param with a .const Aw_P<k>_tab table (selector
+    values or bpm_sync note divisions), or None if no label table is emitted."""
+    if p.get("values"):
+        return p["values"]
+    sync = param_sync_cfg(p)
+    return sync["notes"] if (sync and sync["notes"]) else None
+
+
+def _validate_sync_param(m: dict, p: dict, nm: str, kind: str, problems: list) -> None:
+    """Validate and normalize a time or rate display block on param p."""
+    cfg = p[kind]
+    spec = _SYNC_SPECS[kind]
+    has_bpm = bool(p.get("bpm_sync"))
+    if not isinstance(cfg, dict):
+        problems.append(f"param '{nm}': {kind} must be an object")
+        return
+    if m.get("scaffold") != "cleanroom":
+        problems.append(f"param '{nm}': {kind} requires the cleanroom scaffold")
+        return
+    if "max" in p:
+        problems.append(f"param '{nm}': max is not supported with {kind} (derived automatically)")
+        return
+    if p.get("values") is not None:
+        problems.append(f"param '{nm}': {kind} and values are mutually exclusive")
+        return
+    if kind == "rate" and p.get("time") is not None:
+        problems.append(f"param '{nm}': rate and time are mutually exclusive")
+        return
+    if p.get("curve") is not None:
+        problems.append(f"param '{nm}': {kind} and curve are mutually exclusive")
+        return
+    if has_bpm and p.get("smooth_hex") is not None:
+        problems.append(
+            f"param '{nm}': {kind} with bpm_sync and smooth are mutually exclusive "
+            f"({kind} steps between {spec['unit']} and note divisions)")
+        return
+
+    lo_k, hi_k, step_k = spec["min_key"], spec["max_key"], spec["step_key"]
+    lo, hi = cfg.get(lo_k), cfg.get(hi_k)
+    step = cfg.get(step_k, 1) if step_k else 1
+
+    if not (_is_int(lo) and _is_int(hi) and _is_int(step)):
+        keys = f"{lo_k}, {hi_k}, {step_k}" if step_k else f"{lo_k} and {hi_k}"
+        problems.append(f"param '{nm}': {kind} {keys} must be integers")
+        return
+    if lo < 0 or hi > spec["limit"] or lo > hi or step < 1:
+        extra = f" and {step_k} ({step}) >= 1" if step_k else ""
+        problems.append(
+            f"param '{nm}': {kind} requires 0 <= {lo_k} ({lo}) <= "
+            f"{hi_k} ({hi}) <= {spec['limit']}{extra}")
+        return
+    if step_k and (hi - lo) % step != 0:
+        problems.append(
+            f"param '{nm}': {kind} ({hi_k} - {lo_k}) must be divisible by {step_k}")
+        return
+
+    if has_bpm:
+        notes = (list(spec["default_notes"])
+                 if "notes" not in cfg or cfg["notes"] is None
+                 else cfg["notes"])
+        if not isinstance(notes, list) or not notes or not all(isinstance(n, str) and n for n in notes):
+            problems.append(f"param '{nm}': {kind} notes must be a non-empty list of strings")
+            return
+        import zd2_scaffold
+        for n in notes:
+            raw = zd2_scaffold.ZOOM_NOTE_GLYPHS.get(n)
+            if raw is None:
+                if not n.isascii() or not n.isprintable():
+                    problems.append(
+                        f"param '{nm}': {kind} note {n!r} must be printable ASCII or a known glyph")
+                    continue
+                raw = n.encode("ascii")
+            if len(raw) > VALUE_MAX_CHARS:
+                problems.append(
+                    f"param '{nm}': {kind} note {n!r} encodes to {len(raw)} bytes; "
+                    f"{VALUE_STRIDE}-byte stride allows {VALUE_MAX_CHARS} + NUL")
+        p["value_stride"] = VALUE_STRIDE
+    else:
+        if cfg.get("notes") is not None:
+            problems.append(f"param '{nm}': {kind} notes require bpm_sync: true")
+            return
+        if hi == lo:
+            problems.append(
+                f"param '{nm}': {kind} without bpm_sync requires {hi_k} ({hi}) > {lo_k} ({lo})")
+            return
+        notes = []
+
+    if step_k:
+        cfg[step_k] = step
+    cfg["notes"] = notes
+    p["max"] = ((hi - lo) // step) + len(notes)
+    if _is_int(p.get("default")) and not (0 <= p["default"] <= p["max"]):
+        problems.append(
+            f"param '{nm}': default {p['default']} out of {kind} range 0..{p['max']}")
+
 # Generated per-param edit handler: the hardware-proven edit-handler pattern
 # (get-param -> int-to-float -> scale -> store) with three holes: param index,
 # 1/max scale, coeff slot.
@@ -847,11 +1047,13 @@ def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
         if (isinstance(p.get("values"), list) and p["values"]
                 and p.get("max") is None):
             p["max"] = len(p["values"]) - 1
-        if not isinstance(p.get("max"), int) or not (1 <= p["max"] <= 1000):
-            problems.append(f"param '{nm}': integer max 1..1000 required")
-        if not isinstance(p.get("default"), int) \
-                or not (0 <= p["default"] <= p.get("max", 0)):
-            problems.append(f"param '{nm}': integer default 0..max required")
+        if p.get("time") is None and p.get("rate") is None:
+            if not _is_int(p.get("max")) or not (1 <= p["max"] <= 1000):
+                problems.append(f"param '{nm}': integer max 1..1000 required")
+            if not _is_int(p.get("default")) or not (0 <= p["default"] <= p.get("max", 0)):
+                problems.append(f"param '{nm}': integer default 0..max required")
+        elif not _is_int(p.get("default")):
+            problems.append(f"param '{nm}': integer default required")
         ct = p.setdefault("coeff_type", "float32")
         if ct not in ("float32", "int32"):
             problems.append(
@@ -969,6 +1171,12 @@ def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
         if ct == "int32" and p.get("curve") is not None:
             problems.append(
                 f"param '{nm}': coeff_type 'int32' and curve are mutually exclusive")
+        bs = p.setdefault("bpm_sync", False)
+        if not isinstance(bs, bool):
+            problems.append(f"param '{nm}': bpm_sync must be true or false")
+        for sync_kind in _SYNC_SPECS:
+            if p.get(sync_kind) is not None:
+                _validate_sync_param(m, p, nm, sync_kind, problems)
         if len(nm) > VALUE_UI_CHARS:
             warn(f"param '{nm}': the NAME is {len(nm)} chars; the pedal "
                  f"truncates past {VALUE_UI_CHARS} unless selected")
@@ -1598,6 +1806,17 @@ def gen_params_header(m: dict) -> str:
         "    if (fn) fn(dest, target, rate); else *dest = target;",
         "}",
         "",
+        "/* host BPM sync helper: ctx[34] (ctx+136) = note_to_ms(note_idx, max_ms);",
+        " * returns duration in ms (1..max_ms) or 0 if unavailable / out of range */",
+        "typedef int (*sh_note_to_ms_fn)(int note_idx, int max_ms);",
+        "",
+        "static inline int sh_note_to_ms(void **ctx, int note_idx, int max_ms) {",
+        "    sh_note_to_ms_fn fn = ctx ? (sh_note_to_ms_fn)ctx[34] : (sh_note_to_ms_fn)0;",
+        "    if (!fn) return 0;",
+        "    int ms = fn(note_idx, max_ms);",
+        "    return (ms > 0 && ms <= max_ms) ? ms : 0;",
+        "}",
+        "",
         "/* bind a SH_EDIT_<NAME> hook to a shared static C helper */",
         "#define SH_BIND_EDIT(target, fn) \\",
         "    void target(int click, float *coeff, void **ctx, int slot) { \\",
@@ -1616,50 +1835,56 @@ def gen_params_header(m: dict) -> str:
     return "\n".join(lines)
 
 
+PARAM_W12_UI_STOP         = 0x000002  # Last UI-visible knob (stops the UI knob-page walk)
+PARAM_W12_PHYSICAL_END    = 0x000004  # Physical end of the param table (must sit on final entry)
+PARAM_W12_UI_KNOB         = 0x000010  # Standard UI-visible knob / selector parameter
+PARAM_W12_BPM_SYNC        = 0x000020  # Host BPM / time-sync parameter (paired with PARAM_W13_BPM_SYNC)
+PARAM_W12_POST_UI_SHOWN   = 0x008000  # Shown after the UI stop (e.g. trailing footswitch toggle)
+PARAM_W12_FOOTSWITCH_MODE = 0x100000  # Footswitch LATCH/UNLATCH mode toggle marker (stock EXCITER)
+
+PARAM_W13_FOOTSWITCH_MODE = 0x02      # Footswitch-mode toggle marker in w13
+PARAM_W13_BPM_SYNC        = 0x20      # Host BPM / time-sync parameter flag in w13
+
+
 def param_table_flags(m: dict, p: dict) -> tuple:
     """(w12, w13) for a param-table entry, accounting for the optional
-    footswitch-mode toggle (docs/building-effects.md "Footswitch").
+    footswitch-mode toggle (docs/building-effects.md "Footswitch") and
+    bpm_sync flag.
 
-    Normal params: w12 = 0x16 on the LAST UI knob (the bit-0x02 UI stop),
-    0x10 otherwise; w13 = 0. This is byte-identical to the pre-footswitch
-    builder for any manifest with no footswitch param.
+    Normal params: w12 = 0x16 on the LAST UI knob (UI_KNOB | PHYSICAL_END |
+    UI_STOP), 0x10 otherwise; w13 = 0.
 
     A "footswitch_toggle" param carries the stock EXCITER/KKFLNG1U flags
-    (w12 |= 0x100000 footswitch marker | 0x8000 shown-after-UI-stop;
-    w13 = 0x02). Two placements:
-      - "trailing": true  -> a post-UI-stop toggle (matches EXCITER's
-        `ON/OFF` = LATCH/UnLATCH exactly, 0x108004); excluded from the
-        UI-knob set, so the last real knob keeps the UI stop. This is the
-        hardware-validated placement.
-      - trailing absent    -> the toggle IS a UI knob too (0x118016 when
-        last). Hardware-DISPROVEN as a footswitch (the firmware ignores
-        the mode flags on a UI selector); kept only so the table shape is
-        expressible.
+    (w12 |= FOOTSWITCH_MODE | POST_UI_SHOWN; w13 |= FOOTSWITCH_MODE). Two
+    placements:
+      - "trailing": true  -> post-UI-stop toggle (matches EXCITER's ON/OFF =
+        LATCH/UnLATCH, 0x108004); hardware-validated placement.
+      - trailing absent   -> UI knob + mode flags (0x118016 when last);
+        hardware-DISPROVEN as a footswitch, kept only for expressibility.
+
+    A "bpm_sync" param sets bit 0x20 in both w12 and w13 so the firmware
+    re-invokes its edit handler on global BPM changes.
     """
     params = m["params"]
     ui_knobs = [q for q in params if not q.get("trailing")]
+    is_ui = not p.get("trailing")
     is_last_ui = bool(ui_knobs) and p is ui_knobs[-1]
     is_last_entry = p is params[-1]
-    has_trailing = any(q.get("trailing") for q in params)
-    if p.get("footswitch_toggle"):
-        w12 = 0x100000 | 0x8000
-        if not p.get("trailing"):                 # also a UI knob
-            w12 |= 0x10
-            if is_last_ui:
-                w12 |= 0x02                        # UI stop
-            if is_last_entry:
-                w12 |= 0x04                        # physical end
-        elif is_last_entry:
-            w12 |= 0x04                            # trailing toggle: physical end
-        return w12, 0x02
-    # Normal param. The last UI knob is the UI stop (bit 0x02); it is ALSO the
-    # table's physical end (bit 0x04) ONLY when no trailing footswitch param
-    # follows. With a trailing toggle the 0x04 must move to that toggle, or the
-    # pedal's param-table walk stops at the UI stop and never shows the toggle
-    # (stock EXCITER: VOL = 0x12 UI-stop, ON/OFF = 0x108004 physical-end).
-    if is_last_ui:
-        return (0x12 if has_trailing else 0x16), 0x00
-    return 0x10, 0x00
+    is_fsw = bool(p.get("footswitch_toggle"))
+    is_bpm = bool(p.get("bpm_sync"))
+
+    w12 = (
+        (PARAM_W12_UI_KNOB * is_ui)
+        | (PARAM_W12_UI_STOP * is_last_ui)
+        | (PARAM_W12_PHYSICAL_END * is_last_entry)
+        | ((PARAM_W12_FOOTSWITCH_MODE | PARAM_W12_POST_UI_SHOWN) * is_fsw)
+        | (PARAM_W12_BPM_SYNC * is_bpm)
+    )
+    w13 = (
+        (PARAM_W13_FOOTSWITCH_MODE * is_fsw)
+        | (PARAM_W13_BPM_SYNC * is_bpm)
+    )
+    return w12, w13
 
 
 def gen_table_entries(m: dict) -> str:
@@ -1668,6 +1893,22 @@ def gen_table_entries(m: dict) -> str:
         w0, w1, w2 = struct.unpack(
             "<3I", p["name"].encode("ascii").ljust(12, b"\0"))
         w12, w13 = param_table_flags(m, p)
+        w13_tags = [tag for bit, tag in (
+            (PARAM_W13_FOOTSWITCH_MODE, "footswitch-mode toggle"),
+            (PARAM_W13_BPM_SYNC, "bpm_sync"),
+        ) if w13 & bit]
+        w13_note = f"\t\t; w13 ({' + '.join(w13_tags)})" if w13_tags else ""
+        sync = param_sync_cfg(p)
+        if p.get("values"):
+            w9_line = (f"           .word Aw_P{p['index']}_str"
+                       f"\t\t; w9 = value-display fn ({'/'.join(p['values'])})")
+        elif sync:
+            desc = (f"dual {sync['unit']}/note display fn ({sync['range_desc']} + notes)"
+                    if sync["notes"] else f"{sync['unit']} display fn ({sync['range_desc']})")
+            w9_line = f"           .word Aw_P{p['index']}_str\t\t; w9 = {desc}"
+        else:
+            w9_line = ("           .word 0x00000000\t\t; w9 = 0: host renders the"
+                       " integer")
         out += [
             f"           .word 0x{w0:08x}\t\t; param '{p['name']}' (user param)",
             f"           .word 0x{w1:08x}",
@@ -1678,18 +1919,16 @@ def gen_table_entries(m: dict) -> str:
             "           .word 0x00000000",
             f"           .word Aw_P{p['index']}_edit",
             "           .word 0x00000000",
-            (f"           .word Aw_P{p['index']}_str"
-             f"\t\t; w9 = value-display fn ({'/'.join(p['values'])})"
-             if p.get("values") else
-             "           .word 0x00000000\t\t; w9 = 0: host renders the"
-             " integer"),
+            w9_line,
             "           .word 0x00000000",
             "           .word 0x00000000",
             f"           .word 0x{w12:08x}\t\t; w12"
-            + ("  (0b110 = LAST user param)" if w12 == 0x16
-               else "  (footswitch-mode toggle)" if w12 & 0x8000 else ""),
-            f"           .word 0x{w13:08x}"
-            + ("\t\t; w13 (footswitch-mode toggle)" if w13 else ""),
+            + ("  (footswitch-mode toggle)" if w12 & PARAM_W12_POST_UI_SHOWN
+               else "  (0b110 = LAST user param)"
+               if (w12 & (PARAM_W12_UI_STOP | PARAM_W12_PHYSICAL_END))
+               == (PARAM_W12_UI_STOP | PARAM_W12_PHYSICAL_END)
+               else ""),
+            f"           .word 0x{w13:08x}{w13_note}",
         ]
     return "\n".join(out)
 
@@ -1782,12 +2021,41 @@ def gen_handlers(m: dict) -> str:
             out.append(HANDLER_TEMPLATE.format(
                 pname=p["name"], k=p["index"], slot=p["slot"],
                 pmax=p["max"], scale=f32_hex(1.0 / p["max"])))
-        # selector params additionally get a w9 value-display function
+        # selector, time, and rate params get a w9 value-display function
+        sync = param_sync_cfg(p)
         if p.get("values"):
             out.append(GETSTRING_TEMPLATE.format(
                 pname=p["name"], k=p["index"], vmax=p["max"],
                 stride=VALUE_STRIDE, shift=VALUE_STRIDE.bit_length() - 1,
                 labels="/".join(p["values"])))
+        elif sync:
+            step = sync["step"]
+            scale_step = (
+                f"           MVK.S1        {step},A5\n"
+                f"           MPY32.M1      A4,A5,A4\n"
+                f"           NOP           3\n"
+                if step != 1 else ""
+            )
+            if sync["notes"]:
+                out.append(SYNC_STR_TEMPLATE.format(
+                    pname=p["name"], k=p["index"],
+                    unit=sync["unit"], helper=sync["helper"],
+                    min_val=sync["min_val"], max_val=sync["max_val"],
+                    range_desc=sync["range_desc"],
+                    num_max_click=sync["num_max_click"],
+                    note_start=sync["num_max_click"] + 1,
+                    scale_step=scale_step,
+                    vmax=p["max"], n_notes_max=len(sync["notes"]) - 1,
+                    stride=VALUE_STRIDE, shift=VALUE_STRIDE.bit_length() - 1,
+                    labels="/".join(sync["notes"])))
+            else:
+                out.append(SYNC_NUMERIC_STR_TEMPLATE.format(
+                    pname=p["name"], k=p["index"],
+                    unit=sync["unit"], helper=sync["helper"],
+                    min_val=sync["min_val"], max_val=sync["max_val"],
+                    range_desc=sync["range_desc"],
+                    num_max_click=sync["num_max_click"],
+                    scale_step=scale_step))
     return "".join(out)
 
 
@@ -1939,6 +2207,9 @@ def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
     text_cap = 768 + 128 * len(m["params"])   # scaffold + per-handler budget
     text_cap += 96 * sum(1 for p in m["params"] if p.get("curve"))
     text_cap += 1024 * sum(1 for p in m["params"] if p.get("edit_c"))
+    sync_cfgs = [c for p in m["params"] if (c := param_sync_cfg(p)) is not None]
+    text_cap += 256 * len({c["helper"] for c in sync_cfgs})  # Aw_itoa4 / Aw_itoa_dhz (.align 32)
+    text_cap += 96 * len(sync_cfgs)
     for hp in sorted({p["handler_asm_path"] for p in m["params"]
                       if p.get("handler_asm_path")}):
         # custom handler asm: budget 4 B per instruction-looking line + slack
@@ -1989,8 +2260,8 @@ def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
         assert e[12] == want_w12, f"{p['name']}: w12 {e[12]:#x} != {want_w12:#x}"
         assert e[13] == want_w13, f"{p['name']}: w13 {e[13]:#x} != {want_w13:#x}"
         assert e[6] == e[8] == e[10] == e[11] == 0
-        # w9 = value-display fn for a selector, else 0 (host renders the int)
-        if p.get("values"):
+        # w9 = value-display fn for a selector, time, or rate param, else 0
+        if param_has_display_fn(p):
             assert e[9] == symtab[f"Aw_P{p['index']}_str"], \
                 f"{p['name']}: w9 does not point at its value-display fn"
         else:
@@ -1998,21 +2269,22 @@ def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
     report.append(f"param table: {2 + len(m['params'])} entries match the "
                   "manifest + ABI doc; end marker on last param")
 
-    # --- selector label tables: the bytes the pedal will actually render
-    selectors = [p for p in m["params"] if p.get("values")]
+    # --- selector, time & rate label tables: the bytes the pedal will actually render
+    selectors = [p for p in m["params"] if param_display_labels(p)]
     for p in selectors:
         stride = p["value_stride"]
         base = symtab[f"Aw_P{p['index']}_tab"] - cbase
-        for v, label in enumerate(p["values"]):
+        is_sync = param_sync_cfg(p) is not None
+        for v, label in enumerate(param_display_labels(p)):
             got = const[base + v * stride: base + (v + 1) * stride]
-            want = label.encode("ascii").ljust(stride, b"\0")
+            want = cr.encode_param_label(label, stride, use_note_glyphs=is_sync)
             assert got == want, \
                 (f"{p['name']}: label {v} in .const is {got!r}, want {want!r}")
-            assert got[len(label)] == 0, f"{p['name']}: label {v} not NUL-term"
+            assert got[-1] == 0, f"{p['name']}: label {v} not NUL-term"
     if selectors:
         report.append(
             "selector labels: " + "; ".join(
-                f"{p['name']} = {'/'.join(p['values'])}" for p in selectors)
+                f"{p['name']} = {'/'.join(param_display_labels(p))}" for p in selectors)
             + f" (w9 -> Aw_P<k>_str, {selectors[0]['value_stride']}-byte"
               " stride, NUL-terminated)")
 
@@ -2142,7 +2414,7 @@ def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
         block = "\n".join(stream[i:i + (50 if p.get("curve") else 26)])
         for frag in handler_landmarks(p):
             assert frag in block, f"handler {lbl} missing '{frag}':\n{block}"
-    # the generated w9 value-display functions (selector params)
+    # the generated w9 value-display functions (selector + time/rate params)
     for p in [q for q in m["params"] if q.get("values")]:
         lbl = f"Aw_P{p['index']}_str:"
         i = stream.index(lbl)
@@ -2157,7 +2429,23 @@ def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
                      "STW.D2T1 A5,*+B4[0]", "STW.D2T1 A7,*+B4[1]",
                      "BNOP.S2 B3,5"):
             assert frag in block, f"display fn {lbl} missing '{frag}':\n{block}"
-    n_str = len([q for q in m["params"] if q.get("values")])
+    for p in m["params"]:
+        sync = param_sync_cfg(p)
+        if not sync:
+            continue
+        helper = sync["helper"]
+        assert helper in symtab, f"sync helper symbol {helper} not in symtab"
+        lbl = f"Aw_P{p['index']}_str:"
+        i = stream.index(lbl)
+        block = "\n".join(stream[i:i + (28 if sync["notes"] else 14)])
+        frags = ("CMPGTU.L1 A4,A0,A1", f"BNOP.S1 {helper}")
+        if sync["notes"]:
+            frags += ("LDW.D2T1 *+B5[0],A5", "STW.D2T1 A5,*+B4[0]", "BNOP.S2 B3,5")
+        else:
+            frags += ("[ A1] MV.L1 A0,A4",)
+        for frag in frags:
+            assert frag in block, f"sync display fn {lbl} missing '{frag}':\n{block}"
+    n_str = sum(1 for p in m["params"] if param_has_display_fn(p))
     report.append(f".text: all {4 + len(m['params']) - n_custom + n_str} "
                   "generated functions carry their landmark instructions "
                   f"(full dump: {m['filename']}.text.dis)")
