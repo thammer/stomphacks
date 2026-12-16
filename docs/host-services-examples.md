@@ -48,7 +48,7 @@
 | `ctx+16` | 4 | `smooth(float *dst, float target, float rate)` | `_edit` | `VERIFIED-HW` |
 | `ctx+28..32` | 7..8 | `float **ramp_dst`, `float *ramp_buf` (`64` B) | Audio (`Fx_*`) | `VERIFIED-HW` |
 | `ctx+36..40` | 9..10 | `int32_t **lfo_ramp_dst`, `int32_t *lfo_ramp_buf` (`64` B) | Audio (`Fx_*`) | `STATIC-ONLY` |
-| `ctx+136` | 34 | `int note_to_ms(int note_idx, int max_ms)` | `_edit` (`bpm_sync`) | `VERIFIED-HW` |
+| `ctx+136` | 34 | `int note_to_ms(int note_idx, int max_ms)` | `_edit` (BPM-synced param) | `VERIFIED-HW` |
 | `ctx+160` | 40 | `int get_param(void *param_obj, int idx)` | `_init`, `_onf`, `_edit` | `VERIFIED-HW` |
 | `ctx+172` | 43 | `void *memcpy(void *dst, const void *src, uint32_t n)` | `_init` | `VERIFIED-HW` |
 | `ctx+176` | 44 | `void *memset(void *dst, int val, uint32_t n)` | `_init` | `VERIFIED-HW` |
@@ -72,14 +72,14 @@ static void safe_host_smooth(void **ctx, float *dst, float target, float rate) {
     }
 }
 
-/* Preferred BPM-sync wrapper (already emitted in sh_params.h): */
-void SH_EDIT_TIME(int click, float *coeff, void **ctx, int slot) {
-    if (click <= 2000) {
-        coeff[slot] = (float)click;           /* ms mode */
-    } else {
-        int ms = sh_note_to_ms(ctx, click - 2001, 2000);
-        coeff[slot] = (ms > 0) ? (float)ms : 250.0f;
-    }
+typedef int (*sh_note_to_ms_fn)(int note_idx, int max_ms);
+
+static float safe_note_to_ms(void **ctx, int note_idx, int max_ms, float fallback_ms) {
+    if (!ctx || max_ms <= 0) return fallback_ms;
+    sh_note_to_ms_fn fn = (sh_note_to_ms_fn)ctx[34];   /* ctx+136 */
+    if (!fn) return fallback_ms;
+    int ms = fn(note_idx, max_ms);
+    return (ms > 0 && ms <= max_ms) ? (float)ms : fallback_ms;
 }
 ```
 
@@ -287,9 +287,9 @@ static void safe_update_predelay_tap(void **instance, void **ctx,
 
 ## 7. RTOS Execution Model and UI Isolation
 
-For TI SYS/BIOS preemption tiers, the end-to-end effect lifecycle, Task-level
-timer dispatch (`ctx+52..80`), the 63-slot `ctx` audit, and UI/LCD isolation,
-see [rtos-execution-model.md](rtos-execution-model.md).
+For TI SYS/BIOS preemption tiers, the end-to-end effect lifecycle, and
+Task-level timer dispatch (`ctx+52..80`), see
+[rtos-execution-model.md](rtos-execution-model.md).
 
 ---
 
@@ -301,7 +301,7 @@ see [rtos-execution-model.md](rtos-execution-model.md).
 1. Run `tools-pedal/safe_connect.py` and confirm **Autosave OFF** and
    stock-only saved patches.
 2. Build a minimal probe effect that exercises **one** `ctx[word]` slot inside
-   a `SH_EDIT_*` handler with `NULL` checks and output range clamps.
+   a parameter edit handler with `NULL` checks and output range clamps.
 3. Audition the probe in an unsaved scratch patch across min, mid, and max
    inputs, bypass toggles, chain edits, and browser live-preview.
 4. Uninstall the probe effect before you close the session.
