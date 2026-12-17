@@ -79,6 +79,8 @@ What is known, and what is not:
 
 So the other half of the strategy is:
 
+* **Never unplug the pedal or cut its power while an install, uninstall or
+  backup is running.**
 * **Never upload a file that fails the container-envelope check.** That check
   now refuses the file from both losses.
 * **If a transfer ever hangs, try the rescue BEFORE you power-cycle.** A
@@ -108,8 +110,13 @@ F0 52 00 6E 64 20 00 64 0F 00 00 00 00 00 F7
 
 Then it reads the pedal's reply. The pedal echoes back the value it actually
 applied, so the script CONFIRMS autosave is really off rather than assuming the
-command worked. If the pedal will not confirm it, the script says so, and you
+command worked. If the pedal will not confirm it, the script says so and
+exits with code 3, and you
 stop and check autosave on the pedal's own menu before doing anything else.
+An MS-200D+ (firmware 1.20) confirms this message too, and once this message
+was seen to switch its menu's AUTO SAVE from ON to OFF. That is one
+observation, so on an MS-200D+ still check that AUTO SAVE is OFF in the
+pedal's menu before you put an effect in a patch.
 
 Finally it downloads the current patch and prints the readable strings in it,
 the effect names among them. Unless you have changed it since power-on, the
@@ -169,7 +176,8 @@ and the effect list itself in FLST_SEQ.ZT2:
    model look alike to that check, so never keep two of one model connected.
    `safe_connect.py`, `readback.py` and `pedal_diy.py rescue` take no
    `--port`: for them, connect only the one pedal. `--port` has been used on
-   Linux only.
+   Linux only. On Windows an MS-200D+ gives its input and output ports
+   different names, so `--port` cannot name it there.
 
 ## Installing and updating effects
 
@@ -203,7 +211,8 @@ The installer is deliberately narrow, and it is the safe way to install:
   compared. Any failure closes the file session before the tool exits.
 * **Autosave OFF, confirmed.** Before any real install or uninstall it turns
   autosave off and requires the pedal's own ACK, even if you skipped the
-  opener.
+  opener. On an MS-200D+ it also tells you to check AUTO SAVE in the menu,
+  because there the menu has followed this message only once.
 
 If it refuses, you are exactly where you started. Read why it refused before
 you do anything else. To see the accept-or-refuse decision without touching
@@ -234,7 +243,7 @@ If an install or uninstall ever fails partway, read what the tool prints:
 * The pedal was verified SAFE: nothing changed. Fix the cause and retry.
 * TRANSFER UNRESOLVED: run `pedal_diy.py rescue` **before anything else**,
   with the pedal still powered and connected (optionally with a known-good
-  `FLST_SEQ.ZT2` from your backup). It closes the session and checks the
+  `FLST_SEQ.ZT2` from a backup of this same pedal, never another model's). It closes the session and checks the
   effect list before you reboot.
 
 Add `--remove FILE.ZD2` to the rescue to also remove that effect and its icon
@@ -296,7 +305,12 @@ result before the next one.
    patch (reads only, nothing is written). It lists the saved patches that use
    the effect and goes on, because those patches stay as they are. It refuses
    while the CURRENT patch uses the effect, since that effect's code may be
-   running: select a patch without it first, then uninstall. What the pedal
+   running: select a saved patch without it first, then uninstall. Do not
+   just take the effect out of the current patch without saving: on an
+   MS-60B+ a file transfer reset the current patch to its saved state (16
+   times out of 16), and the tool does not know which saved patch is
+   selected. If the selected patch is in the list it prints, select another
+   one first. What the pedal
    does with a saved patch whose effect is gone has not been tested, so
    reinstall the effect before you select one of the listed patches. Any read
    that fails or does not check out also refuses, and nothing is changed. This
@@ -309,26 +323,35 @@ result before the next one.
 
 Bytes 12 to 15 of a ZD2 file are a bit field zoom-zt2 calls the target. In
 Zoom's own effects, every MS-50G+, MS-60B+ and MS-70CDR+ effect has bit
-`0x0080` set, and every MS-80IR+ effect has bit `0x0200` set (some of them
-have `0x0080` as well). The builder sets the target from the manifest's
+`0x0080` set, every MS-80IR+ effect has bit `0x0200` set (some of them
+have `0x0080` as well), and every MS-200D+ effect has bit `0x0100` set and
+neither of the other two. The builder sets the target from the manifest's
 `"model"` line, and a `"target"` line can change it as long as the model's
 own bit stays set: `"model": "ms-80ir+", "target": "0x0200"` builds a file
 only an MS-80IR+ takes (docs/building-effects.md).
 
 Before any upload, `pedal_diy.py` checks the target three ways:
 
-1. the file must have bit `0x0080` or bit `0x0200` set;
+1. the file must have bit `0x0080`, `0x0200` or `0x0100` set;
 2. once the pedal has said which model it is, and before the pedal is put
    into PC mode, the file must have that model's own bit: `0x0200` on an
-   MS-80IR+, `0x0080` on the MS-50G+, MS-60B+ and MS-70CDR+. In the same
+   MS-80IR+, `0x0100` on an MS-200D+, `0x0080` on the MS-50G+, MS-60B+ and
+   MS-70CDR+. In the same
    step, the file's group byte (offset 95) must be a category that model
    has, and its group name (offset 111) must be that model's name for it:
-   group 9 is SFX on an MS-60B+ but REVERB on the guitar pedals, and group
-   6 is TOOL on an MS-80IR+ but MODULATION elsewhere. The table is the
+   group 9 is SFX on an MS-60B+ but REVERB on the MS-50G+ and MS-70CDR+,
+   and group 6 is TOOL on an MS-80IR+ and an MS-200D+ but MODULATION on the
+   other three. The table is the
    builder's, taken from each model's stock files. This is what lets one
    file serve several pedals safely: it goes on every model where its
    group means the same thing, and nowhere else;
 3. a model the installer has no rule for is refused.
+
+A rule is not a test. The MS-200D+ rule, taken from its stock files, has
+been tested with one file: this installer installed, read back and
+uninstalled the TOOL example `XXGAIN2D` on an MS-200D+ (firmware 1.20),
+and read all 250 saved patches before the uninstall. It has not installed
+a file in any other group there.
 
 Why check 2 exists: in one test, a file built for the MS-70CDR+ (target
 `0x0090`) installed on an MS-80IR+ and read back unchanged, but in a patch
@@ -346,8 +369,11 @@ build then installed and read back byte-identical.
 If you know what you are doing, for example you are trying an effect on a
 model nobody has tested these tools on yet, you can give
 `--skip-model-check`. It leaves check 1 out without a word, and turns checks
-2 and 3 into a printed warning that names the flag. The flag comes first,
-before the command:
+2 and 3 into a printed warning that names the flag. One part of check 2
+stays on: a group the connected model does not have is still refused. The
+effect list files an effect under its group, so such an install would add a
+new section to the pedal's list, and an uninstall leaves that section
+behind, empty. The flag comes first, before the command:
 
 ```
 .venv/bin/python3 tools-pedal/pedal_diy.py --skip-model-check install   MYGAIN.ZD2
@@ -360,6 +386,19 @@ is on, and it writes it to the log. It changes nothing else: the header
 constant, the checksum, the section layout, the icon check, the free-space
 and load-limit checks, the autosave-OFF confirmation and every timeout stay
 on.
+
+The session opener refuses every pedal but the MS-50G+, MS-60B+, MS-70CDR+,
+MS-80IR+ and MS-200D+. To open another pedal of the same family (the
+G2/G2X FOUR, B2 FOUR, GCE-3 or MS-90LP+), give it the same flag first:
+
+```
+.venv/bin/python3 tools-pedal/safe_connect.py --skip-model-check <output-dir>
+```
+
+It then prints a warning and goes on. These tools have not been used on
+those pedals, and what the autosave-OFF message does on them is not known,
+so check AUTO SAVE in the pedal's own menu before you put an effect in a
+patch. Any other device is still refused.
 
 What you take on when you use it: on a model these tools have not been used
 on, the load limit and the free-space margin the installer checks against

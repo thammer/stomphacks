@@ -31,12 +31,12 @@ The guarantees this script enforces:
      requires the pedal's own ACK (pedal_common.assert_autosave_off).
   7. Before any upload (install, writetest) the file's container ENVELOPE
      must satisfy the stock-corpus invariants (check_envelope): header @4
-     = 120, valid checksum, a target @12 with bit 0x0080 or 0x0200
-     set (see 7b), sections that tile
+     = 120, valid checksum, a target @12 with bit 0x0080, 0x0200 or
+     0x0100 set (see 7b), sections that tile
      the file exactly to the trailer, the constant-zero header bytes, a
-     group byte that is a group of one of the four models in
-     tools/model_groups.py (MS-50G+, MS-60B+, MS-70CDR+, MS-80IR+; it need
-     not equal
+     group byte that is a group of one of the five models in
+     tools/model_groups.py (MS-50G+, MS-60B+, MS-70CDR+, MS-80IR+,
+     MS-200D+; it need not equal
      the id's top byte, see 7c), and a printable name and
      version. An install additionally requires the companion icon to pass
      check_zic (the pedal parses the icon too). The file uploaded in both
@@ -45,8 +45,9 @@ The guarantees this script enforces:
      deletes by name), so a bad file can always be removed.
   7b. Once the pedal has said which model it is, an upload (install,
      writetest) is refused unless the file's target @12 has the bit that
-     every stock effect of THAT model has: 0x0200 on an MS-80IR+, 0x0080
-     on an MS-50G+, MS-60B+ or MS-70CDR+. A model with no such rule here
+     every stock effect of THAT model has: 0x0200 on an MS-80IR+, 0x0100
+     on an MS-200D+, 0x0080 on an MS-50G+, MS-60B+ or MS-70CDR+. A model
+     with no such rule here
      is refused. It runs before any file is sent. `--skip-model-check`
      leaves 7's target check out without a word, turns this check into a
      printed warning that names the flag, and changes nothing else
@@ -107,9 +108,11 @@ is for installing on a model this tool has not been used on, at your own
 risk. It turns the checks of the file's target @12 and of its group
 against the connected model (7, 7b, 7c) into warnings; every other check
 stays on, including the envelope's check that the group belongs to one of
-the four known models. Read SAFETY.md, "Installing on an
-untested model", first. The override is printed and logged
-(SKIP-MODEL-CHECK). Anywhere but first, it is refused.
+the five known models. A group the connected model does not have stays
+refused even with the flag (the effect list would get a new section for
+it, and an uninstall leaves that section behind). Read SAFETY.md,
+"Installing on an untested model", first. The override is printed and
+logged (SKIP-MODEL-CHECK). Anywhere but first, it is refused.
 
 `--dry-run` runs every safety check and prints exactly what it would do,
 without touching the pedal (so an uninstall's dry run cannot read the
@@ -165,7 +168,8 @@ PIN_OPTIONS = ("--port", "--expect-model")
 # --skip-model-check: turns the checks of the file's target @12 and of its
 # group against the connected model into warnings (guarantees 7, 7b, 7c), for a developer installing on a model
 # this tool has not been used on. A LEADING flag (the very first argument),
-# refused anywhere else; every other check stays on.
+# refused anywhere else; every other check stays on, and a group the
+# connected model does not have stays refused (_group_missing).
 SKIP_MODEL_CHECK_FLAG = "--skip-model-check"
 SKIP_MODEL_CHECK_DOC = 'SAFETY.md, section "Installing on an untested model"'
 
@@ -204,25 +208,27 @@ def read_zd2(path):
 # The header target @12 is a bitfield. zoom-zt2's zoomzt2.py names bit
 # 0x0080 "ms-50g+" and bit 0x0200 "ms-80ir+". In the stock files: every
 # MS-50G+, MS-60B+ and MS-70CDR+ effect has 0x0080 set; every MS-80IR+
-# effect has 0x0200 set, and 15 of its 40 have 0x0080 too. An upload must
+# effect has 0x0200 set, and 15 of its 40 have 0x0080 too; every MS-200D+
+# effect has 0x0100 set, and none has 0x0080 or 0x0200. An upload must
 # have the bit of the model it goes to. On an MS-80IR+, an effect with
 # target 0x0090 installed and read back byte-equal, but in a patch it
 # showed ON with every parameter at 0 and no name on the screen (one
 # session, seen twice); the build that worked there changed the target
 # and the effect's group name, so which of the two mattered is not known.
-# A 0x0200-only file has not been tried on the other three models. A
+# A 0x0200-only file has not been tried on the other four models. A
 # model with no row here is refused. This table lists the models whose
 # stock files were surveyed; it does not say a model was tested.
 TARGET_MODEL_BIT = {"MS-50G+": 0x0080, "MS-60B+": 0x0080,
-                    "MS-70CDR+": 0x0080, "MS-80IR+": 0x0200}
-TARGET_ANY_MODEL_BIT = 0x0080 | 0x0200
+                    "MS-70CDR+": 0x0080, "MS-80IR+": 0x0200,
+                    "MS-200D+": 0x0100}
+TARGET_ANY_MODEL_BIT = 0x0080 | 0x0200 | 0x0100
 
 
 def check_target_for_model(data, model):
     """The per-model half of the target check: a list of violations for
     uploading this container to a pedal that says it is `model` (empty
-    means allowed). check_envelope() checks only that 0x0080 or 0x0200 is
-    set, because it runs before the pedal is asked."""
+    means allowed). check_envelope() checks only that 0x0080, 0x0200 or
+    0x0100 is set, because it runs before the pedal is asked."""
     target = struct.unpack_from("<I", data, 12)[0]
     bit = {k.upper(): v for k, v in TARGET_MODEL_BIT.items()}.get(
         (model or "").upper())
@@ -239,8 +245,8 @@ def check_target_for_model(data, model):
 # The group byte @95 and the group name @111 (11 bytes, NUL-terminated) say
 # which browser category an effect sits in, and each model numbers its
 # categories its own way: group 9 is SFX on an MS-60B+ but REVERB on an
-# MS-70CDR+, and group 6 is TOOL on an MS-80IR+ but MODULATION on the
-# guitar pedals. One file may serve several models when its group byte AND
+# MS-70CDR+, and group 6 is TOOL on an MS-80IR+ and an MS-200D+ but
+# MODULATION on the other three. One file may serve several models when its group byte AND
 # name agree on each of them; the target bits alone cannot say that. The
 # table is MODEL_GROUP_NAMES in tools/model_groups.py, taken from the stock
 # files of each model; the builder writes from the same table, so the
@@ -287,6 +293,28 @@ def check_model_fit(data, model):
         data, model)
 
 
+def _group_missing(data, model):
+    """The one part of the per-model check --skip-model-check does not turn
+    off: a header group byte @95 that is no group of the connected model,
+    when this installer has a group table for that model. The effect list
+    files an effect under that byte (with the group patch), so such an
+    install would add a new section to the pedal's list after the model's
+    own, and the uninstall takes the entry out but leaves the empty section
+    behind. Returns a message, or None. A table that cannot be loaded
+    returns None here: check_envelope() refuses that case on its own."""
+    try:
+        import model_groups
+        table = model_groups.MODEL_GROUP_NAMES.get((model or "").lower())
+    except Exception:
+        return None
+    if table is None or data[GROUP_OFF] in table:
+        return None
+    return ("its group %d is not a group of the %s (its groups are %s), so "
+            "the install would add a section for group %d to the pedal's "
+            "effect list, and an uninstall leaves that section behind, empty"
+            % (data[GROUP_OFF], model, sorted(table), data[GROUP_OFF]))
+
+
 def _skip_hint():
     return ("If you know what you are doing, %s turns this check off at "
             "your own risk; read %s first." % (SKIP_MODEL_CHECK_FLAG,
@@ -303,6 +331,12 @@ def target_gate(path, skip=False):
             data = f.read()
         target = struct.unpack_from("<I", data, 12)[0]
         errs = check_model_fit(data, model)
+        missing = _group_missing(data, model) if errs and skip else None
+        if missing:
+            die("refusing to upload %s to this %s even with %s: %s. The flag "
+                "does not cover a group the model does not have; read %s."
+                % (os.path.basename(path), model, SKIP_MODEL_CHECK_FLAG,
+                   missing, SKIP_MODEL_CHECK_DOC), EXIT_REFUSED)
         if errs and skip:
             print("pedal_diy: WARNING - %s: %s. Going ahead because %s was "
                   "given. On a model this installer has not been used on, "
@@ -327,8 +361,9 @@ def check_envelope(data, check_target=True):
     list of violations; empty means clean.
 
     Every stock ZD2 across five pedal models satisfies the container
-    invariants; the group check knows the groups of four of them
-    (tools/model_groups.py), so a stock file of another model can fail it.
+    invariants except one: the group check knows the groups of all five
+    (tools/model_groups.py) but not group 29, so the six MS-200D+ CMNDRV
+    files in group 29 fail it.
     Every build this project's tools produce passes them all. The container
     that preceded both 2026-07 pedal losses violated the first one: its
     header word at offset 4 carried a stale build size where every stock
@@ -337,7 +372,7 @@ def check_envelope(data, check_target=True):
     pedal's storage again: uploads are refused unless every check passes.
 
     `check_target=False` (--skip-model-check) leaves out the one check on
-    the target @12; the MS-200D+ stock files (0x0100) fail it by design.
+    the target @12.
     """
     errs = []
     if len(data) < 144 or data[:4] != b"ZDLF":
@@ -355,9 +390,10 @@ def check_envelope(data, check_target=True):
                     "computed 0x%08x)" % (stored, calc))
     target = struct.unpack_from("<I", data, 12)[0]
     if check_target and not target & TARGET_ANY_MODEL_BIT:
-        errs.append("target 0x%04x has neither bit 0x0080 (set in every "
-                    "stock MS-50G+, MS-60B+ and MS-70CDR+ effect) nor bit "
-                    "0x0200 (set in every stock MS-80IR+ effect)" % target)
+        errs.append("target 0x%04x has none of the bits 0x0080 (set in "
+                    "every stock MS-50G+, MS-60B+ and MS-70CDR+ effect), "
+                    "0x0200 (every stock MS-80IR+ effect) and 0x0100 (every "
+                    "stock MS-200D+ effect)" % target)
     # The remaining header invariants hold in 633/633 stock files
     # (verified across the stock corpus) and in every build these tools
     # produce; a violation means a malformed or corrupted container.
@@ -936,6 +972,13 @@ def _autosave_off(pedal, expect_model=None, patch_scan=None,
                                                 expect_model=expect_model,
                                                 port=port)
     print("pedal_diy: autosave OFF, confirmed by the pedal's own ACK")
+    if isinstance(info, dict) and \
+            (info.get("name") or "").upper() == "MS-200D+":
+        # On this model the menu followed this message once (SAFETY.md,
+        # "Before anything else"); the menu is the check that counts.
+        print("pedal_diy: on an MS-200D+ the menu's AUTO SAVE has followed "
+              "this message only once. Check that AUTO SAVE is OFF in the "
+              "pedal's menu before you put an effect in a patch.")
     try:
         if model_check is not None:
             model_check(info["name"])
@@ -943,6 +986,7 @@ def _autosave_off(pedal, expect_model=None, patch_scan=None,
             patch_scan()
     finally:
         pedal_common.editor_off(pedal)
+    return info.get("name") if isinstance(info, dict) else None
 
 
 def _leave_pcmode(sess, why):
@@ -1050,7 +1094,7 @@ def _compute_flst(pedal, sess, op, path, eid, name):
 
 
 def _execute(pedal, sess, op, path, eid, name, margin=None,
-             skip_model_check=False):
+             skip_model_check=False, model=None):
     """Compute+validate the effect list, run the transfer, report. Assumes
     `sess` is already in PC mode. `pedal` is only used for its ZT2 grammar
     helpers (add_effect_from_filename). Returns an exit code. This is the
@@ -1110,6 +1154,9 @@ def _execute(pedal, sess, op, path, eid, name, margin=None,
               "retr%s). Now, in order (SAFETY.md):"
               % (result["flst_retries"],
                  "y" if result["flst_retries"] == 1 else "ies"))
+        if (model or "").upper() == "MS-200D+":
+            print("  0. On an MS-200D+: check that AUTO SAVE is OFF in the "
+                  "pedal's menu before you put the effect in a patch.")
         print("  1. A build you are still testing: audition it in a scratch "
               "patch and NEVER save the patch.")
         print("  2. A released effect you trust may be saved into patches, "
@@ -1159,14 +1206,14 @@ def _run_transfer(op, path, eid, name, margin=None, expect_model=None,
     gate = (target_gate(path, skip=skip_model_check)
             if op != "uninstall" else None)
     try:
-        _autosave_off(pedal, expect_model, patch_scan=scan, model_check=gate,
-                      port=port)
+        model = _autosave_off(pedal, expect_model, patch_scan=scan,
+                              model_check=gate, port=port)
         sess.pcmode_on()
         if op == "writetest":
             return _writetest(sess, path, eid, name, margin=margin,
                               skip_model_check=skip_model_check)
         return _execute(pedal, sess, op, path, eid, name, margin=margin,
-                        skip_model_check=skip_model_check)
+                        skip_model_check=skip_model_check, model=model)
     finally:
         if pedal.is_connected():
             pedal.disconnect()
@@ -1510,7 +1557,7 @@ def main(argv):
         i = rest.index("--expect-model")
         if i + 1 >= len(rest):
             die("--expect-model needs a MODEL (e.g. MS-70CDR+, MS-50G+, "
-                "MS-80IR+, MS-60B+)", EXIT_REFUSED)
+                "MS-80IR+, MS-60B+, MS-200D+)", EXIT_REFUSED)
         expect_model = rest[i + 1]
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import pedal_common

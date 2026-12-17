@@ -1527,6 +1527,49 @@ def s41_uninstall_patch_scan():
     check("nothing written, no file session, PC mode never entered",
           untouched(mock), repr(unexpected(mock)))
 
+    # an MS-200D+ holds 250 patches, banks of 10: the count needs both of
+    # its 7-bit bytes, and every slot up to 250 is read
+    big = [stock] * 250
+    big[127] = uses            # patch 128: bank 12, program 7
+    big[249] = rec_only        # patch 250: bank 24, program 9
+    mock = mock_pedal.MockPedal(patches=big, current_patch=stock)
+    code, saved, out = scan(mock)
+    check("250 patches (an MS-200D+): patches 128 and 250 are listed",
+          code is None and saved == [(128, "Fuzz Lead"), (250, "Odd One")],
+          "%r %r %s" % (code, saved, out[-300:]))
+    check("  all 250 slots were read, read-only",
+          "read 250 saved patches" in out
+          and sum(1 for p in mock.rx_log if p[3] == 0x46) == 250
+          and untouched(mock), repr(unexpected(mock))[:200])
+
+    # the backup (backup_pedal.py) reads the patches through zoom-zt2's
+    # patch_check and patch_download: on the same 250-patch mock they say
+    # 250 in banks of 10 and fetch patch 128 and patch 250 whole
+    class _ZtOnMock(zoomzt2.zoomzt2):
+        """zoom-zt2 on the mock: its blocking receive() becomes one poll,
+        which the mock answers at once or not at all."""
+        def __init__(self, m):
+            inp, self.outport = m.as_mido_ports()
+
+            class _Recv:
+                def receive(self):
+                    msg = inp.poll()
+                    if msg is None:
+                        raise RuntimeError("the mock did not answer")
+                    return msg
+            self.inport = _Recv()
+
+    mock = mock_pedal.MockPedal(patches=big, current_patch=stock)
+    zt = _ZtOnMock(mock)
+    count, _, bsize = zt.patch_check()
+    check("250 patches: zoom-zt2's count for the backup is 250, banks of 10",
+          (count, bsize) == (250, 10), repr((count, bsize)))
+    got128, got250 = zt.patch_download(128), zt.patch_download(250)
+    check("  and it fetches patch 128 and patch 250 byte for byte",
+          bytes(got128)[:len(uses)] == uses
+          and bytes(got250)[:len(rec_only)] == rec_only,
+          "%d %d bytes" % (len(got128 or b""), len(got250 or b"")))
+
     mock = mock_pedal.MockPedal(patches=[stock] * 3, current_patch=stock,
                                 bank_size=3)
     code, saved, out = scan(mock)
@@ -1813,15 +1856,29 @@ def s43_group_differs_from_id():
 
 def s42_target_gate_per_model():
     print("S42: the per-model check: the envelope accepts a target "
-          "with bit 0x0080 or 0x0200 set, and an upload must have the bit "
-          "every stock effect of the CONNECTED model has (0x0200 on an "
-          "MS-80IR+, 0x0080 on the MS-50G+, MS-60B+ and MS-70CDR+) and a "
+          "with bit 0x0080, 0x0200 or 0x0100 set, and an upload must have "
+          "the bit every stock effect of the CONNECTED model has (0x0200 on "
+          "an MS-80IR+, 0x0100 on an MS-200D+, 0x0080 on the MS-50G+, "
+          "MS-60B+ and MS-70CDR+) and a "
           "group byte and group name that model gives the same meaning, "
           "refused before any file is sent; uninstall is never checked; "
           "--skip-model-check (first argument only) turns the target checks "
-          "into warnings and nothing else")
+          "into warnings and nothing else, and a group the connected model "
+          "does not have stays refused with it")
     import pedal_diy
     import pedal_common
+    import model_groups
+    union = 0
+    for bit in pedal_diy.TARGET_MODEL_BIT.values():
+        union |= bit
+    check("TARGET_ANY_MODEL_BIT (0x%04x) is the union of the per-model bits "
+          "(0x%04x)" % (pedal_diy.TARGET_ANY_MODEL_BIT, union),
+          pedal_diy.TARGET_ANY_MODEL_BIT == union)
+    check("the target table and the group table name the same models",
+          set(k.lower() for k in pedal_diy.TARGET_MODEL_BIT)
+          == set(model_groups.MODEL_GROUP_NAMES),
+          "%r %r" % (sorted(pedal_diy.TARGET_MODEL_BIT),
+                     sorted(model_groups.MODEL_GROUP_NAMES)))
     zd2_path = os.path.join(_ROOT, "effects", "gain", "build", "XXGAIN.ZD2")
     zic_path = os.path.splitext(zd2_path)[0] + ".ZIC"
     if not (os.path.exists(zd2_path) and os.path.exists(zic_path)):
@@ -1835,21 +1892,22 @@ def s42_target_gate_per_model():
     skip_flag = pedal_diy.SKIP_MODEL_CHECK_FLAG
 
     for t in (0x0080, 0x0090, 0x00a0, 0x00b0, 0x0200, 0x0280, 0x0290,
-              0x0300):
+              0x0300, 0x0100):
         errs = pedal_diy.check_envelope(_retarget(good, t))
         check("envelope: target 0x%04x passes" % t, errs == [], repr(errs))
-    for t in (0x0010, 0x0100, 0x0001):
+    for t in (0x0010, 0x0040, 0x0001):
         errs = pedal_diy.check_envelope(_retarget(good, t))
         check("envelope: target 0x%04x is flagged (and only that)" % t,
               len(errs) == 1 and errs[0].startswith("target ")
-              and "0x0080" in errs[0] and "0x0200" in errs[0], repr(errs))
+              and "0x0080" in errs[0] and "0x0200" in errs[0]
+              and "0x0100" in errs[0], repr(errs))
         errs = pedal_diy.check_envelope(_retarget(good, t),
                                         check_target=False)
         check("envelope, check_target=False: target 0x%04x passes" % t,
               errs == [], repr(errs))
     bad4 = bytearray(good)
     bad4[4:8] = (121).to_bytes(4, "little")
-    errs = pedal_diy.check_envelope(_retarget(bytes(bad4), 0x0100),
+    errs = pedal_diy.check_envelope(_retarget(bytes(bad4), 0x0010),
                                     check_target=False)
     check("envelope, check_target=False: header @4 = 121 still fails",
           len(errs) == 1 and errs[0].startswith("header @4"), repr(errs))
@@ -1861,7 +1919,10 @@ def s42_target_gate_per_model():
             (0x0290, "MS-80IR+", ok), (0x0200, "MS-80IR+", ok),
             (0x0090, "ms-80ir+", no), (0x0090, "MS-80IR+", no),
             (0x0200, "MS-70CDR+", no), (0x0200, "MS-50G+", no),
-            (0x0200, "MS-60B+", no), (0x0100, "MS-200D+", no),
+            (0x0200, "MS-60B+", no), (0x0100, "MS-200D+", ok),
+            (0x0100, "ms-200d+", ok), (0x0090, "MS-200D+", no),
+            (0x0290, "MS-200D+", no), (0x0100, "MS-70CDR+", no),
+            (0x0100, "MS-60B+", no), (0x0100, "MS-80IR+", no),
             (0x0090, "MS-90LP+", no), (0x0090, None, no)):
         errs = pedal_diy.check_target_for_model(_retarget(good, t), model)
         check("target 0x%04x on %s: %s" % (t, model,
@@ -1874,6 +1935,7 @@ def s42_target_gate_per_model():
     gain70 = good                                         # 0x0090 7 SFX
     gain60 = _regroup(_retarget(good, 0x00a0), 9, "SFX")  # MS-60B+ build
     gain80 = _regroup(_retarget(good, 0x0290), 6, "TOOL")  # MS-80IR+ build
+    gain200 = _regroup(_retarget(good, 0x0100), 6, "TOOL")  # MS-200D+ build
     drive = _regroup(good, 3, "DRIVE")       # both guitar pedals
     check("the gain build is group 7 'SFX' (what the cases below assume)",
           good[95] == 7 and good[111:115] == b"SFX\x00", repr(good[95:122]))
@@ -1894,7 +1956,19 @@ def s42_target_gate_per_model():
             ("a DRIVE build", drive, "MS-50G+", ok),
             ("a DRIVE build", drive, "MS-70CDR+", ok),
             ("group 6 named SFX", _regroup(good, 6, "SFX"), "MS-70CDR+", no),
-            ("the gain build", gain70, "MS-200D+", no),
+            ("the gain build (no group 7, no bit 0x0100)", gain70,
+             "MS-200D+", no),
+            ("the MS-200D+ build", gain200, "MS-200D+", ok),
+            ("an MS-200D+ PREAMP build",
+             _regroup(_retarget(good, 0x0100), 5, "PREAMP"), "MS-200D+", ok),
+            ("an MS-200D+ file in the engine group 29",
+             _regroup(_retarget(good, 0x0100), 29, "DRIVE"), "MS-200D+", no),
+            ("the MS-200D+ build (TOOL there too, but no bit 0x0200)",
+             gain200, "MS-80IR+", no),
+            ("the MS-200D+ build (6 is MODULATION there)", gain200,
+             "MS-70CDR+", no),
+            ("the MS-80IR+ build (TOOL there too, but no bit 0x0100)",
+             gain80, "MS-200D+", no),
             ("the gain build", gain70, None, no)):
         errs = pedal_diy.check_model_fit(data, model)
         check("model fit: %s on %s: %s" % (label, model,
@@ -1905,9 +1979,12 @@ def s42_target_gate_per_model():
     paths = {}
     for key, data in ((0x0090, good), (0x0200, _retarget(good, 0x0200)),
                       (0x0100, _retarget(good, 0x0100)),
+                      (0x0010, _retarget(good, 0x0010)),
                       ("gain80", gain80),
                       ("gain80-0200", _regroup(_retarget(good, 0x0200), 6,
-                                               "TOOL"))):
+                                               "TOOL")),
+                      ("gain200", gain200),
+                      ("tool-0090", _regroup(good, 6, "TOOL"))):
         d = tempfile.mkdtemp(prefix="tgtgate")
         paths[key] = os.path.join(d, "XXGAIN.ZD2")
         with open(paths[key], "wb") as f:
@@ -1916,8 +1993,9 @@ def s42_target_gate_per_model():
             f.write(icon)
 
     def _what(key):
-        return {"gain80": "0x0290 TOOL", "gain80-0200": "0x0200 TOOL"}.get(
-            key) or "0x%04x" % key
+        return {"gain80": "0x0290 TOOL", "gain80-0200": "0x0200 TOOL",
+                "gain200": "0x0100 TOOL",
+                "tool-0090": "0x0090 TOOL"}.get(key) or "0x%04x" % key
 
     # _autosave_off runs the check with the model the pedal gave, and
     # leaves editor mode whether it passes or refuses
@@ -1935,9 +2013,15 @@ def s42_target_gate_per_model():
                 ("MS-70CDR+", 0x0200, False, no),
                 ("MS-70CDR+", "gain80", False, no),
                 ("MS-70CDR+", 0x0090, False, ok),
-                ("MS-80IR+", 0x0090, True, ok),
+                ("MS-80IR+", 0x0090, True, no),      # no group 7 there
+                ("MS-80IR+", "tool-0090", True, ok),
                 ("MS-70CDR+", "gain80", True, ok),
-                ("MS-200D+", 0x0090, True, ok)):
+                ("MS-200D+", 0x0090, True, no),      # no group 7 there
+                ("MS-200D+", "gain80", True, ok),
+                ("MS-200D+", "gain200", False, ok),
+                ("MS-200D+", 0x0090, False, no),
+                ("MS-200D+", "gain80", False, no),
+                ("MS-80IR+", "gain200", False, no)):
             ident["name"] = model
             del events[:]
             out = io.StringIO()
@@ -1960,9 +2044,17 @@ def s42_target_gate_per_model():
             if not allowed:
                 check("  the refusal names %s and SAFETY.md" % skip_flag,
                       skip_flag in text and "SAFETY.md" in text, text[-300:])
-            if skip_mc:
+            check("  the AUTO SAVE menu line %s on a %s" % (
+                      "is printed" if model == "MS-200D+" else "is not printed",
+                      model),
+                  ("AUTO SAVE" in text) == (model == "MS-200D+"), text[-300:])
+            if skip_mc and allowed:
                 check("  with the skip it printed a WARNING",
                       "WARNING" in text, text[-300:])
+            if skip_mc and not allowed:
+                check("  the refusal says the flag does not cover a group the "
+                      "model does not have",
+                      "does not cover a group" in text, text[-300:])
 
         # end to end against the mock pedal: a refused install sends no
         # file and leaves the effect list alone
@@ -1984,7 +2076,12 @@ def s42_target_gate_per_model():
                     ("MS-70CDR+", "gain80", False, no),
                     ("MS-80IR+", "gain80-0200", False, ok),
                     ("MS-80IR+", "gain80", False, ok),
-                    ("MS-80IR+", 0x0090, True, ok)):
+                    ("MS-80IR+", 0x0090, True, no),
+                    ("MS-80IR+", "tool-0090", True, ok),
+                    ("MS-200D+", "gain200", False, ok),
+                    ("MS-200D+", 0x0090, False, no),
+                    ("MS-200D+", 0x0090, True, no),
+                    ("MS-200D+", "gain80", False, no)):
                 ident["name"] = model
                 # the list carries a stock entry in the file's own group
                 _, eid, name, _ = pedal_diy.classify(paths[t])
@@ -2016,6 +2113,36 @@ def s42_target_gate_per_model():
                           and mock.files.get(fs.FLST_NAME) == flst
                           and not mock.wedged(),
                           "%r %s" % (how, out.getvalue()[-300:]))
+
+            # an MS-200D+ list ends with group 29 (the six CMNDRV files):
+            # the install adds to the end of section 6, and section 29 stays
+            ident["name"] = "MS-200D+"
+            _, eid, name, _ = pedal_diy.classify(paths["gain200"])
+            flst = make_flst([("NGATE.ZD2", "1.00", 0x06000001),
+                              ("CMNDRV0.ZD2", "1.00", 0x1D000E00)])
+            mock = mock_pedal.MockPedal(files={fs.FLST_NAME: flst})
+            pedal_diy._connect = lambda *a, **k: _FakePedal(mock)
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out), \
+                        contextlib.redirect_stderr(out):
+                    rc = pedal_diy._run_transfer("install", paths["gain200"],
+                                                 eid, name)
+            except SystemExit as e:
+                rc = ("exit", e.code)
+            secs = []
+            if fs.FLST_NAME in mock.files:
+                for g in zoomzt2.ZT2.parse(mock.files[fs.FLST_NAME])[1]:
+                    gid = g["group"]
+                    gid = gid.int if hasattr(gid, "int") else int(gid)
+                    secs.append((gid, [e["effect"] for e in g["effects"]]))
+            check("install of the MS-200D+ build on a mocked MS-200D+ list "
+                  "that ends with group 29: exit 0, XXGAIN.ZD2 at the end of "
+                  "section 6, section 29 as it was",
+                  rc == pedal_diy.EXIT_OK and secs == [
+                      (6, ["NGATE.ZD2", "XXGAIN.ZD2"]),
+                      (29, ["CMNDRV0.ZD2"])],
+                  "%r %r %s" % (rc, secs, out.getvalue()[-300:]))
         finally:
             pedal_diy._connect = saved_connect
     finally:
@@ -2058,7 +2185,10 @@ def s42_target_gate_per_model():
     for model, t, allowed in (("MS-80IR+", 0x0090, no),
                               ("MS-80IR+", "gain80-0200", ok),
                               ("MS-70CDR+", 0x0200, no),
-                              ("MS-70CDR+", "gain80", no)):
+                              ("MS-70CDR+", "gain80", no),
+                              ("MS-200D+", "gain200", ok),
+                              ("MS-200D+", 0x0090, no),
+                              ("MS-200D+", "gain80", no)):
         how, val, calls, text = _main(["install", paths[t], "--expect-model",
                                        model, "--dry-run"])
         want = ("returned", pedal_diy.EXIT_OK) if allowed \
@@ -2066,16 +2196,23 @@ def s42_target_gate_per_model():
         check("install --dry-run --expect-model %s, file %s: %s, no "
               "pedal" % (model, _what(t), "OK" if allowed else "REFUSED"),
               (how, val) == want and not calls, "%s %r" % (how, val))
-    how, val, calls, text = _main([skip_flag, "install", paths[0x0090],
+    how, val, calls, text = _main([skip_flag, "install", paths["tool-0090"],
                                    "--expect-model", "MS-80IR+", "--dry-run"])
-    check("%s install --dry-run --expect-model MS-80IR+, target 0x0090: OK "
-          "with a WARNING, no pedal" % skip_flag,
+    check("%s install --dry-run --expect-model MS-80IR+, target 0x0090 in "
+          "TOOL: OK with a WARNING, no pedal" % skip_flag,
           (how, val) == ("returned", pedal_diy.EXIT_OK) and not calls
           and "WARNING" in text, "%s %r %s" % (how, val, text[-300:]))
     with open(pedal_diy.LOGFILE) as f:
         logged = f.read()
     check("  it is logged SKIP-MODEL-CHECK", "SKIP-MODEL-CHECK" in logged,
           logged[-200:])
+    how, val, calls, text = _main([skip_flag, "install", paths[0x0090],
+                                   "--expect-model", "MS-80IR+", "--dry-run"])
+    check("%s install --dry-run --expect-model MS-80IR+, a file in group 7 "
+          "(no such group there): REFUSED, no pedal" % skip_flag,
+          (how, val) == ("exit", pedal_diy.EXIT_REFUSED) and not calls
+          and "does not cover a group" in text,
+          "%s %r %s" % (how, val, text[-300:]))
     how, val, calls, text = _main([skip_flag, "--free-margin-kb", "64",
                                    "install", paths[0x0090], "--dry-run"])
     check("%s before --free-margin-kb 64: OK, no pedal" % skip_flag,
@@ -2095,16 +2232,21 @@ def s42_target_gate_per_model():
         check("%s %s: REFUSED (exit 2), no pedal" % (skip_flag, label),
               (how, val) == ("exit", pedal_diy.EXIT_REFUSED) and not calls,
               "%s %r %s" % (how, val, text[-300:]))
-    how, val, calls, text = _main(["install", paths[0x0100], "--dry-run"])
-    check("install --dry-run, target 0x0100: REFUSED, the message names %s "
+    how, val, calls, text = _main(["install", paths[0x0010], "--dry-run"])
+    check("install --dry-run, target 0x0010: REFUSED, the message names %s "
           "and SAFETY.md" % skip_flag,
           (how, val) == ("exit", pedal_diy.EXIT_REFUSED) and not calls
           and skip_flag in text and "SAFETY.md" in text,
           "%s %r %s" % (how, val, text[-300:]))
-    how, val, calls, text = _main([skip_flag, "install", paths[0x0100],
+    how, val, calls, text = _main([skip_flag, "install", paths[0x0010],
                                    "--dry-run"])
-    check("%s install --dry-run, target 0x0100: OK, no pedal" % skip_flag,
+    check("%s install --dry-run, target 0x0010: OK, no pedal" % skip_flag,
           (how, val) == ("returned", pedal_diy.EXIT_OK) and not calls,
+          "%s %r %s" % (how, val, text[-300:]))
+    how, val, calls, text = _main(["install", paths["gain200"], "--dry-run"])
+    check("install --dry-run, the MS-200D+ build (0x0100 TOOL), no "
+          "--expect-model: OK, no "
+          "pedal", (how, val) == ("returned", pedal_diy.EXIT_OK) and not calls,
           "%s %r %s" % (how, val, text[-300:]))
 
 
@@ -2193,6 +2335,244 @@ def s36_free_margin_override():
           and code == pedal_diy.EXIT_REFUSED)
 
 
+def s44_safe_connect_gates():
+    """safe_connect.py: a device outside the MS Plus effect pedals gets
+    nothing but the identity request; no autosave ACK exits 3."""
+    print("S44: safe_connect refuses a non-MS-Plus device and exits 3 "
+          "without an autosave ACK")
+    import mido
+    import pedal_common
+    import safe_connect
+
+    def ident(model):
+        return [0x7E, 0x00, 0x06, 0x02, 0x52, 0x6E, 0x00, model, 0x00,
+                ord("1"), ord("."), ord("2"), ord("0")]
+
+    def ack(v):
+        return [0x52, 0x00, 0x6E, 0x64, 0x20, 0x01, 0x64, 0x0F, v, 0x00]
+
+    class FakePorts(object):
+        name = "ZOOM MS Plus Series MIDI 1"
+
+        def __init__(self, model, autosave_ack):
+            self.model, self.autosave_ack = model, autosave_ack
+            self.sent, self.queue = [], []
+
+        def send(self, msg):
+            d = list(msg.data)
+            self.sent.append(d)
+            if d == list(pedal_common.IDENTITY_REQUEST):
+                self.queue.append(ident(self.model))
+            elif d == list(safe_connect.AUTOSAVE_OFF):
+                if self.autosave_ack is not None:
+                    self.queue.append(ack(self.autosave_ack))
+            elif d == list(safe_connect.CURRENT_PATCH_REQ):
+                self.queue.append([0x52, 0x00, 0x6E, 0x64, 0x12, 0, 0, 0])
+            elif d in (list(safe_connect.EDITOR_ON),
+                       list(safe_connect.EDITOR_OFF)):
+                self.queue.append([0x52, 0x00, 0x6E, 0x00])
+
+        def poll(self):
+            if self.queue:
+                return mido.Message("sysex", data=self.queue.pop(0))
+            return None
+
+    pins = []
+
+    def fake_resolve(port, expect_model):
+        # the pin's own checks are pedal_common's selftest; here only
+        # whether safe_connect hands the pin on, and refuses a bad one
+        if port != FakePorts.name:
+            raise pedal_common.PortPinError("--port %r is not listed" % port)
+        return port, port
+
+    def fake_connect(pedal, port=None, expect_model=None):
+        pins.append((port, expect_model))
+        return True
+
+    def run(model, autosave_ack, extra=()):
+        ports = FakePorts(model, autosave_ack)
+        del pins[:]
+
+        class FakePedal(object):
+            def __init__(self):
+                self.inport = self.outport = ports
+
+            def connect(self):
+                return True
+
+            def disconnect(self):
+                pass
+
+            def unpack(self, data):
+                return bytes(data)
+
+        saved = (safe_connect.zoomzt2.zoomzt2,
+                 pedal_common.assert_single_pedal_port,
+                 pedal_common.resolve_pedal_ports,
+                 pedal_common.connect_pedal, sys.argv)
+        out = io.StringIO()
+        tmp = tempfile.mkdtemp(prefix="sc_selftest_")
+        try:
+            safe_connect.zoomzt2.zoomzt2 = FakePedal
+            pedal_common.assert_single_pedal_port = lambda *a, **k: None
+            pedal_common.resolve_pedal_ports = fake_resolve
+            pedal_common.connect_pedal = fake_connect
+            sys.argv = ["safe_connect.py", tmp] + list(extra)
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(out):
+                try:
+                    how = ("returned", safe_connect.main())
+                except SystemExit as e:
+                    how = ("exit", e.code)
+        finally:
+            (safe_connect.zoomzt2.zoomzt2,
+             pedal_common.assert_single_pedal_port,
+             pedal_common.resolve_pedal_ports,
+             pedal_common.connect_pedal, sys.argv) = saved
+        return how, ports.sent, out.getvalue()
+
+    idreq = list(pedal_common.IDENTITY_REQUEST)
+    how, sent, text = run(0x1C, 0)                       # G2/G2X FOUR
+    check("a G2/G2X FOUR is refused (exit 2) after the identity request "
+          "alone", how == ("exit", 2) and sent == [idreq],
+          "%r %r %s" % (how, sent, text[-200:]))
+    how, sent, text = run(0x26, None)                    # MS-70CDR+, no ACK
+    check("no autosave ACK: exit 3, editor mode left, no patch read",
+          how == ("returned", safe_connect.EXIT_AUTOSAVE_UNCONFIRMED)
+          and sent[-1] == list(safe_connect.EDITOR_OFF)
+          and list(safe_connect.CURRENT_PATCH_REQ) not in sent,
+          "%r %s" % (how, text[-200:]))
+    how, sent, text = run(0x26, 1)                       # ACK says ON
+    check("an ACK reporting autosave ON exits non-zero",
+          how[0] == "exit" and how[1] not in (0, None), "%r" % (how,))
+    how, sent, text = run(0x26, 0)                       # the healthy open
+    check("a confirmed ACK on an MS-70CDR+: exit 0, no AUTO SAVE menu line",
+          how == ("returned", 0) and "CONFIRMED" in text
+          and "AUTO SAVE" not in text, "%r %s" % (how, text[-200:]))
+    how, sent, text = run(0x25, 0)                       # MS-200D+
+    check("a confirmed ACK on an MS-200D+: exit 0, the AUTO SAVE menu line",
+          how == ("returned", 0) and "AUTO SAVE" in text,
+          "%r %s" % (how, text[-200:]))
+
+    # --port and --expect-model (PIN_OPTIONS), as in backup_pedal/pedal_diy
+    check("safe_connect declares PIN_OPTIONS",
+          safe_connect.PIN_OPTIONS == ("--port", "--expect-model"))
+    P = FakePorts.name
+    how, sent, text = run(0x25, 0, ["--port", P])
+    check("--port without --expect-model: exit 2, nothing sent",
+          how == ("returned", 2) and sent == [] and not pins,
+          "%r %r %s" % (how, sent, text[-200:]))
+    how, sent, text = run(0x25, 0, ["--expect-model", "MS-1"])
+    check("an unknown --expect-model: exit 2, nothing sent",
+          how == ("returned", 2) and sent == [], "%r %r" % (how, sent))
+    how, sent, text = run(0x25, 0, ["--port", "ZOOM MS Plus Series MIDI 9",
+                                    "--expect-model", "MS-200D+"])
+    check("a --port the pin refuses: refused, nothing opened or sent",
+          how[0] == "exit" and how[1] not in (0, None) and sent == []
+          and not pins, "%r %r %s" % (how, sent, text[-200:]))
+    how, sent, text = run(0x25, 0, ["--port", P, "--expect-model", "MS-200D+"])
+    check("--port P --expect-model MS-200D+ on an MS-200D+: the pin is "
+          "handed on, exit 0",
+          how == ("returned", 0) and pins == [(P, "MS-200D+")]
+          and "CONFIRMED" in text, "%r %r %s" % (how, pins, text[-200:]))
+    how, sent, text = run(0x25, 0, ["--expect-model", "MS-70CDR+"])
+    check("--expect-model MS-70CDR+ on an MS-200D+: refused after the "
+          "identity request alone",
+          how[0] == "exit" and how[1] not in (0, None) and sent == [idreq],
+          "%r %r %s" % (how, sent, text[-200:]))
+    how, sent, text = run(0x26, 0, ["--help"])
+    check("a dash-prefixed output dir is never taken: usage, exit 2, "
+          "nothing sent",
+          how == ("returned", 2) and sent == [], "%r %r" % (how, sent))
+
+    # --skip-model-check: an MS Plus family model outside the five goes
+    # ahead with a warning; the flag goes first; another device stays refused
+    flag = safe_connect.SKIP_MODEL_CHECK_FLAG
+    how, sent, text = run(0x1C, 0, [])
+    check("without the flag a G2/G2X FOUR is refused and the refusal names "
+          "the flag", how == ("exit", 2) and flag in text,
+          "%r %s" % (how, text[-200:]))
+
+    # run() puts the output dir first, so the flag-first forms get their own
+    # call with the argv built by hand
+    tmp2 = tempfile.mkdtemp(prefix="sc_selftest_")
+    ports = FakePorts(0x1C, 0)
+
+    class FakePedal2(object):
+        def __init__(self):
+            self.inport = self.outport = ports
+
+        def connect(self):
+            return True
+
+        def disconnect(self):
+            pass
+
+        def unpack(self, data):
+            return bytes(data)
+
+    def call_main(argv, fake_pedal):
+        saved = (safe_connect.zoomzt2.zoomzt2,
+                 pedal_common.assert_single_pedal_port,
+                 pedal_common.connect_pedal, sys.argv)
+        out = io.StringIO()
+        try:
+            safe_connect.zoomzt2.zoomzt2 = fake_pedal
+            pedal_common.assert_single_pedal_port = lambda *a, **k: None
+            pedal_common.connect_pedal = fake_connect
+            sys.argv = ["safe_connect.py"] + argv
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(out):
+                try:
+                    how = ("returned", safe_connect.main())
+                except SystemExit as e:
+                    how = ("exit", e.code)
+        finally:
+            (safe_connect.zoomzt2.zoomzt2,
+             pedal_common.assert_single_pedal_port,
+             pedal_common.connect_pedal, sys.argv) = saved
+        return how, out.getvalue()
+
+    how, text = call_main([flag, tmp2], FakePedal2)
+    check("--skip-model-check first on a G2/G2X FOUR: a warning, exit 0",
+          how == ("returned", 0) and ("WARNING (%s)" % flag) in text
+          and list(safe_connect.AUTOSAVE_OFF) in ports.sent,
+          "%r %s" % (how, text[-300:]))
+    ports = FakePorts(0x1C, 0)
+    how, text = call_main([tmp2, flag], FakePedal2)
+    check("--skip-model-check after the output dir: refused, nothing sent",
+          how == ("returned", 2) and ports.sent == [],
+          "%r %r %s" % (how, ports.sent, text[-200:]))
+    ports = FakePorts(0x0, 0)        # its identity is rewritten to family 0x58
+    saved_parse = pedal_common.parse_identity_reply
+
+    def classic_reply(b):
+        info = saved_parse(b)
+        if info is not None:
+            info = dict(info, family=0x0058, name="MS-50G")
+        return info
+    pedal_common.parse_identity_reply = classic_reply
+    try:
+        how, text = call_main([flag, tmp2], FakePedal2)
+    finally:
+        pedal_common.parse_identity_reply = saved_parse
+    check("--skip-model-check on a classic MS-50G (another family): still "
+          "refused after the identity request alone",
+          how == ("exit", 2) and ports.sent == [idreq],
+          "%r %r %s" % (how, ports.sent, text[-200:]))
+    ports = FakePorts(0x0, 0)
+    pedal_common.parse_identity_reply = classic_reply
+    try:
+        how, text = call_main([tmp2], FakePedal2)
+    finally:
+        pedal_common.parse_identity_reply = saved_parse
+    check("a classic MS-50G without the flag: refused, and the refusal does "
+          "not suggest the flag, which cannot help there",
+          how == ("exit", 2) and flag not in text,
+          "%r %s" % (how, text[-200:]))
+
+
 def main():
     print(__doc__.split("\n")[0])
     print()
@@ -2224,7 +2604,8 @@ def main():
                      s40_refusal_and_safe_abort_leave_pcmode,
                      s41_uninstall_patch_scan,
                      s42_target_gate_per_model,
-                     s43_group_differs_from_id):
+                     s43_group_differs_from_id,
+                     s44_safe_connect_gates):
         scenario()
         print()
 

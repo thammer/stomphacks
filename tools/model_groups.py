@@ -34,4 +34,10 @@ MODEL_GROUP_NAMES = {
     "ms-60b+":   {1: "DYNAMICS", 2: "FILTER", 3: "DRIVE", 4: "PREAMP",
                   5: "BASS AMP", 6: "MODULATION", 7: "PITCH SHIFT",
                   8: "SYNTH", 9: "SFX", 10: "DELAY", 11: "REVERB"},
+    # the drive pedal's six groups. Its stock files also put six files,
+    # CMNDRV0 to CMNDRV5, in group 29 (DRIVE); other stock effects appear
+    # to name them by id. It is left out here, so a build for group 29 is
+    # refused
+    "ms-200d+":  {1: "BOOSTER", 2: "OVERDRIVE", 3: "DISTORTION", 4: "FUZZ",
+                  5: "PREAMP", 6: "TOOL"},
 }

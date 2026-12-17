@@ -68,6 +68,20 @@
       "prefix": "GH",
       "status": "assigned",
       "url": "https://github.com/daneguitarist"
+    },
+    {
+      "nickname": "DutchGuitarDude",
+      "low16": "0xa080-0xa0bf",
+      "prefix": "DG",
+      "status": "assigned",
+      "url": "https://github.com/DutchGuitarDude"
+    },
+    {
+      "nickname": "hverv",
+      "low16": "0xa0c0-0xa0ff",
+      "prefix": "HV",
+      "status": "assigned",
+      "url": "https://github.com/nealstewart"
     }
   ]
 }

@@ -125,12 +125,14 @@ three-word descriptor:
 | [1] | The end address (start plus size) |
 | [2] | The size in bytes |
 
-The size is 705,600 bytes: 4 seconds of mono float32 at 44.1 kHz. That is
-measured to the byte on the MS-70CDR+ and the MS-50G+: a test effect that only
-makes sound when the block is at least a given size passes at 705,600 and fails
-at 705,616. It reads the same alone and as the sixth effect behind five stock
-delays, all on, so the block does not shrink in a full chain. It has not been
-measured on the MS-60B+, MS-80IR+ or MS-200D+.
+The size is 705,600 bytes: 4 seconds of mono float32 at 44.1 kHz. A test
+effect that only makes sound when the block is at least a given size passes
+at 705,600 and fails at 705,616 on all five: the MS-50G+ (firmware 1.40),
+the MS-60B+ (firmware 1.20), the MS-70CDR+ (firmware 1.20), the MS-80IR+
+(firmware 1.10) and the MS-200D+ (firmware 1.20). On the MS-70CDR+ the
+descriptor's size word itself reads 705,600. On the MS-70CDR+ and the
+MS-50G+ it reads the same alone and as the sixth effect behind five stock
+delays, all on, so the block does not shrink in a full chain.
 
 Two instances of one effect in the same chain get separate blocks. On the
 MS-50G+, two instances of a test delay, one of them writing while bypassed,
@@ -234,6 +236,28 @@ Your knobs get the rest, and the pipeline assigns them. More coefficient slots
 and host services exist than this page lists; the ones here are what a knob
 effect needs.
 
+### What a saved patch keeps
+
+A saved patch keeps each effect in a fixed 24-byte entry, whatever its knob
+count: one bit for on/off, the effect id, then the knob values. The knobs do
+not all get the same room. The knob number is the knob's place in the
+manifest's list, not its coefficient slot.
+
+| Knob | 1 to 5 | 6 to 8 | 9 | 10 to 12 | 13 | 14 to 16 | 17 to 19 | 20 on |
+|---|---|---|---|---|---|---|---|---|
+| Bits kept | 12 | 8 | 12 | 8 | 12 | 8 | 1 | none |
+
+* A knob with 8 bits keeps only the low byte of its value, with no clamp: 300
+  is saved as 44. So a knob there needs a max of 255 or less, and the build
+  checks it. A knob that needs a larger range goes at knob 1 to 5, 9 or 13.
+* Knobs 17 to 19 keep only the lowest bit, and knob 20 loads as 1 whatever
+  was saved. That is why the build stops at 16 knobs.
+* While the patch is being edited, every knob holds its full range. The limits
+  above are only about what a saved patch brings back.
+
+Measured on the MS-70CDR+ with firmware 1.20, with effects of 10 to 17 and of
+29 knobs. The other models are not measured.
+
 ### The stock VOL curve
 
 Every stock VOL knob, 0 to 100, maps through the same curve, decoded and
@@ -288,6 +312,12 @@ Edit handlers fire while the effect is bypassed, confirmed on hardware, so they
 must be safe to run in any on/off state. They read a parameter, write a
 coefficient or register a ramp, and nothing else.
 
+The audio function keeps being called while the effect is switched off. On the
+MS-50G+ with firmware 1.40 and on the MS-70CDR+ with firmware 1.20 it ran the
+whole time the effect was off (switched off over MIDI, not by the footswitch).
+Other firmware is not measured, so a kernel should depend neither on running
+nor on not running while it is off.
+
 ## Init, and why it runs more often than you think
 
 init does three things: copy the default coefficients into the live table (the
@@ -337,7 +367,6 @@ install and audition it with the safe wrapper described in
   is unknown. They are proven NOT to size the instance[3] buffer, and they are not a
   function of the table sizes.
 * The real size of the state grant above the proven 192-byte floor.
-* The size of the instance[3] buffer on the MS-60B+, MS-80IR+ and MS-200D+.
 * Writable data sections (.fardata, .far) are accepted by the loader, but the
   per-instance semantics are unknown; two chain instances of one effect might
   share them. Until that is settled, keep mutable state in instance[2].

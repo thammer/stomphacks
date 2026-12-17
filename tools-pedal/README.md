@@ -23,17 +23,28 @@ Do not automate past it.
    afterwards.
 4. Fail closed. On any unexpected response: stop, print the state, exit. No
    retries, no fallbacks.
+5. **Never unplug the pedal or cut its power while an install, uninstall or
+   backup is running.**
 
 ## The scripts
 
 * `safe_connect.py <output-dir>` - the session opener. Run it first, every
-  session. It connects, records the pedal and firmware identity, sends the
-  autosave-OFF command and refuses to continue unless the pedal's own ACK
-  confirms autosave is actually off, then downloads the current patch and prints
+  session. It connects, records the pedal and firmware identity (any device
+  other than an MS-50G+, MS-60B+, MS-70CDR+, MS-80IR+ or MS-200D+ is refused
+  before anything else is sent), sends the autosave-OFF command and reads the
+  pedal's own ACK: it stops if the pedal reports autosave ON, and if no ACK
+  comes it says so, tells you to check the pedal's menu before anything else,
+  and exits with code 3. Then it downloads the current patch and prints
   the effects it references so you can check it is stock-only. Autosave OFF is the
-  invariant the whole anti-bricking model rests on (SAFETY.md), which is why this
-  tool will not proceed until the pedal confirms it. With more than one MS Plus
-  pedal connected it refuses before it opens any port.
+  invariant the whole anti-bricking model rests on (SAFETY.md). On an
+  MS-200D+ it also tells you to check AUTO SAVE in the menu. With more than one MS Plus
+  pedal connected it refuses before it opens any port; `--expect-model MODEL`
+  after the output dir refuses any other model, and `--port "<exact port
+  name>"` (only together with `--expect-model`) opens the pedal on that port,
+  as with `backup_pedal.py`. `--skip-model-check`, given first, lets another
+  pedal of the MS Plus family (the G2/G2X FOUR, B2 FOUR, GCE-3 or MS-90LP+)
+  go ahead with a warning; read [SAFETY.md](../SAFETY.md) "Installing on an
+  untested model" first.
 * `backup_pedal.py <output-dir>` - a full backup: every effect file, every patch
   memory slot, `FLST_SEQ.ZT2`. Run it before your first write to any pedal. It is
   resumable, so a run you had to kill just restarts and skips what it already
@@ -59,8 +70,9 @@ Do not automate past it.
   invariants every stock effect satisfies: the constant 120 at header offset 4,
   a valid checksum, the MS Plus target bit, sections that tile the file
   exactly to the trailer, the constant-zero header bytes, a group byte that
-  is a category of the MS-50G+, MS-60B+, MS-70CDR+ or MS-80IR+ (the four
-  models in `../tools/model_groups.py`), and a printable name and version. An install also
+  is a category of the MS-50G+, MS-60B+, MS-70CDR+, MS-80IR+ or MS-200D+
+  (the five models in `../tools/model_groups.py`), and a printable name and
+  version. An install also
   requires the companion icon to pass a structural check (the pedal parses
   the icon too). A file that fails any of them is refused before any
   pedal contact; uninstall is exempt, so a bad file can always be removed.
@@ -78,8 +90,8 @@ Do not automate past it.
   so connect only that pedal for it). Then it
   forces autosave OFF and requires the pedal's ACK. Before an upload it then
   checks the file's target bits against that model: `0x0200` must be set
-  for an MS-80IR+, `0x0080` for the MS-50G+, MS-60B+ and MS-70CDR+, and a
-  model it has no rule for is refused. It also checks the file's group
+  for an MS-80IR+, `0x0100` for an MS-200D+, `0x0080` for the MS-50G+,
+  MS-60B+ and MS-70CDR+, and a model it has no rule for is refused. It also checks the file's group
   number and group name against that model's categories.
   `--skip-model-check`, given first,
   turns the target and group checks into warnings and nothing else (so a
@@ -91,8 +103,10 @@ Do not automate past it.
   reads every saved patch and the current patch (reads only), lists the saved
   patches that use the effect, and refuses while the current patch uses it
   (select a patch without it first); a read that fails or does not decode
-  also refuses. That check is tested against `mock_pedal.py`, and the
-  refusal has run on an MS-50G+, an MS-60B+, an MS-70CDR+ and an MS-80IR+. It
+  also refuses. That check is tested against `mock_pedal.py` (up to 250
+  saved patches, as an MS-200D+ holds), and the refusal has run on an MS-50G+, an
+  MS-60B+, an MS-70CDR+ and an MS-80IR+. On an MS-200D+ (firmware 1.20) the
+  read of all 250 saved patches has run, with no patch using the effect. It
   always uploads the icon with the effect. Add `--dry-run` to run every check
   without touching the pedal (so an uninstall's dry run does not read the
   patches), or `classify` to see its decision on a file and nothing more.

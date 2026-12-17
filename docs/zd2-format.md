@@ -137,7 +137,8 @@ proceed on a byte-exact result.
   is hardware-proven to load and run; see "Before you release an effect"
   in [ip-and-licensing.md](ip-and-licensing.md)).
 * The `target` bitfield: this release builds `0x0090` for the MS-50G+ and
-  MS-70CDR+, `0x00a0` for the MS-60B+ and `0x0290` for the MS-80IR+ (see
+  MS-70CDR+, `0x00a0` for the MS-60B+, `0x0290` for the MS-80IR+ and
+  `0x0100` for the MS-200D+ (see
   "Building for a pedal model" in
   [building-effects.md](building-effects.md)); what each single bit means
   is not worked out.

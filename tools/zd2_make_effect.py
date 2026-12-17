@@ -2,8 +2,9 @@
 """Build a ZD2 effect for an MS Plus pedal from a C kernel and a manifest.json.
 
 The manifest's "model" line picks the pedal model the file is for:
-"ms-70cdr+" (the default) and "ms-50g+" share one file; "ms-60b+" and
-"ms-80ir+" each get their own (docs/building-effects.md). A "models" list
+"ms-70cdr+" (the default) and "ms-50g+" share one file; "ms-60b+",
+"ms-80ir+" and "ms-200d+" each get their own (docs/building-effects.md). A
+"models" list
 instead builds one file per model into build/<model>/, each with that
 model's group number as the id's top byte, or, with "one_id": true, with
 one id on every model and the group number in the header only
@@ -51,7 +52,8 @@ none of those are assigned to a knob. coeff[3] is zeroed by the firmware
 every time the tuner closes and coeff[2] is the stock output-level
 convention, so neither is handed out by default either (an explicit "slot"
 can still ask for them, with a warning). Knobs without a "slot" get [5],
-[6], ... [14] in order: up to 10.
+[6], ... [20] in order: up to 16. A knob whose saved value keeps only 8
+bits (knobs 6-8, 10-12 and 14-16) needs a max of 255 or less.
 """
 
 from __future__ import annotations
@@ -97,11 +99,23 @@ OK_RELOC_TYPES = {0x01: "R_C6000_ABS32",
 # setting after any tuner use. coeff[2] is the stock output-level convention
 # and is likewise not handed out by default. Both stay reachable through an
 # explicit "slot" (the build prints a warning). The default order is
-# therefore [5..14]: up to 10 params. The scaffold's _Coe/init-memcpy are
-# 16 words / 64 B.
-FREE_COEFF_SLOTS = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+# therefore [5..20]: up to 16 params. The scaffold's _Coe and its init copy
+# are 16 words / 64 B up to slot 15 and grow to 24 words / 96 B when a slot
+# above 15 is in use (load_manifest sets the size per build).
+FREE_COEFF_SLOTS = list(range(5, 21))
 UNSAFE_DEFAULT_SLOTS = {2: "the stock output-level convention slot",
                         3: "the slot the firmware zeroes at tuner close"}
+
+# Why 16 knobs and no more: what a saved patch keeps. A patch stores each
+# effect's knob values in a fixed 24-byte entry, the same for every knob
+# count (docs/zd2-abi.md, "What a saved patch keeps"; measured on the
+# MS-70CDR+, firmware 1.20). Knobs 1-5, 9 and 13 keep 12 bits (0..4095);
+# knobs 6-8, 10-12 and 14-16 keep 8 bits and store only the low byte of the
+# value (300 comes back as 44); knobs 17-19 keep one bit, knob 20 always
+# loads as 1, and knobs past 20 keep nothing. So 16 is the largest count
+# whose every knob comes back from a saved patch.
+MAX_PARAMS = 16
+EIGHT_BIT_KNOBS = (6, 7, 8, 10, 11, 12, 14, 15, 16)
 
 # Selector value-label tables (manifest "values"). The generated GetString
 # function copies one fixed-stride entry to the host's display buffer, so the
@@ -112,6 +126,13 @@ UNSAFE_DEFAULT_SLOTS = {2: "the stock output-level convention slot",
 VALUE_STRIDE = 8          # bytes per label; 2 word-copies, word-aligned
 VALUE_MAX_CHARS = VALUE_STRIDE - 1
 VALUE_UI_CHARS = 5        # past this the pedal truncates the on-screen text
+
+# Advice, not requirements: the longest texts the sym.bios.is listing takes
+# for a hosted effect today (docs/building-effects.md, "Text lengths for
+# hosting"). A longer text builds and works on the pedal; the build only
+# prints a note, so the author can shorten it before asking for hosting.
+HOSTING_EXPLANATION_CHARS = 200
+HOSTING_DESCRIPTION_CHARS = 1200
 
 STATE_BYTES_FLOOR = 16    # stock init zeroes this much regardless
 STATE_BYTES_MAX = 192     # proven floor of the firmware per-slot scratch
@@ -142,7 +163,7 @@ Aw_P{k}_edit:
            LDW.D1T1      *A4[1],A6         ; A6 = coefficient table
            MV.L1X        B3,A1             ; save the return address
            LDW.D1T1      *A4[0],A4         ; host-call arg (as stock handlers)
-           MVK.L2        {k},B4            ; parameter index {k} = '{pname}'
+           {mvk2}        {k},B4            ; parameter index {k} = '{pname}'
            NOP           1
            CALLP.S2      __call_stub,B3
  ||        MV.L2         B0,B31            ; A4 = get-param(obj, {k})
@@ -209,7 +230,7 @@ Aw_P{k}_edit:
            LDW.D1T1      *A4[1],A6         ; A6 = coefficient table
            MV.L1X        B3,A1             ; save the return address
            LDW.D1T1      *A4[0],A4         ; host-call arg (as stock handlers)
-           MVK.L2        {k},B4            ; parameter index {k} = '{pname}'
+           {mvk2}        {k},B4            ; parameter index {k} = '{pname}'
            NOP           1
            CALLP.S2      __call_stub,B3
  ||        MV.L2         B0,B31
@@ -243,7 +264,7 @@ Aw_P{k}_edit:
            LDW.D1T1      *A4[1],A6         ; A6 = coefficient table
            MV.L1X        B3,A1             ; save the return address
            LDW.D1T1      *A4[0],A4         ; host-call arg (as stock handlers)
-           MVK.L2        {k},B4            ; parameter index {k} = '{pname}'
+           {mvk2}        {k},B4            ; parameter index {k} = '{pname}'
            NOP           1
            CALLP.S2      __call_stub,B3
  ||        MV.L2         B0,B31            ; A4 = get-param(obj, {k})
@@ -603,7 +624,7 @@ def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
     # "target": the container's target word, when the model's default is
     # not what you want, e.g. "0x0200" for a file only an MS-80IR+ takes
     # (the default for that model, 0x0290, also carries the 0x0080 bit of
-    # the other three). It must keep the model's own bit
+    # the MS-50G+, MS-60B+ and MS-70CDR+). It must keep the model's own bit
     # (zd2_from_scratch.MODEL_OWN_BIT).
     target = m.get("target")
     if target is not None:
@@ -728,13 +749,13 @@ def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
                 "(a distinguishing suffix is enough: 'Tremolo AW' does not "
                 'collide), or set "allow_stock_name_collision": true to '
                 "build it anyway (docs/id-scheme.md)")
-    # param cap: 10 on cleanroom (the default order [5..14] inside the
-    # 16-word _Coe; slots 2 and 3 are only reachable explicitly).
+    # param cap: 16 (every knob's value survives a saved patch; see
+    # MAX_PARAMS). Slots 2 and 3 are only reachable explicitly.
     free_slots = FREE_COEFF_SLOTS
-    if not (1 <= len(m["params"]) <= len(free_slots)):
-        problems.append(f"1..{len(free_slots)} params supported on the "
+    if not (1 <= len(m["params"]) <= MAX_PARAMS):
+        problems.append(f"1..{MAX_PARAMS} params supported on the "
                         f"{m['scaffold']} scaffold")
-    for p in m["params"]:
+    for knob, p in enumerate(m["params"], start=1):
         nm = p.get("name", "")
         if not (1 <= len(nm) <= 12) or not nm.isascii():
             problems.append(f"param name '{nm}' must be 1-12 ascii chars")
@@ -747,6 +768,14 @@ def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
             p["max"] = len(p["values"]) - 1
         if not isinstance(p.get("max"), int) or not (1 <= p["max"] <= 1000):
             problems.append(f"param '{nm}': integer max 1..1000 required")
+        elif knob in EIGHT_BIT_KNOBS and p["max"] > 255:
+            problems.append(
+                f"param '{nm}' is knob {knob}, whose value a saved patch "
+                f"keeps in 8 bits; with a max of {p['max']} a value above "
+                "255 comes back from a saved patch as its low byte (300 "
+                "as 44). Use a max of 255 or less, or move it to knob "
+                "1-5, 9 or 13 "
+                "(docs/zd2-abi.md, \"What a saved patch keeps\")")
         if not isinstance(p.get("default"), int) \
                 or not (0 <= p["default"] <= p.get("max", 0)):
             problems.append(f"param '{nm}': integer default 0..max required")
@@ -850,6 +879,12 @@ def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
         if len(nm) > VALUE_UI_CHARS:
             warn(f"param '{nm}': the NAME is {len(nm)} chars; the pedal "
                  f"truncates past {VALUE_UI_CHARS} unless selected")
+        ex = p.get("explanation")
+        if isinstance(ex, str) and len(ex) > HOSTING_EXPLANATION_CHARS:
+            warn(f"param '{nm}': the explanation is {len(ex)} characters. "
+                 "Advice only: the sym.bios.is listing takes up to "
+                 f"{HOSTING_EXPLANATION_CHARS}, so shorten it if you want "
+                 "the effect hosted there")
 
         # "footswitch_toggle": this param is the firmware's LATCH/UNLATCH
         # footswitch-mode toggle (docs/building-effects.md "Footswitch").
@@ -1130,6 +1165,12 @@ def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
                  if isinstance(m.get("author"), str) else None)
         m["badge"] = entry[0] if entry else PLAYGROUND_PREFIX
     m.setdefault("description", f"{m['name']}, a DIY effect.")
+    if isinstance(m["description"], str) \
+            and len(m["description"]) > HOSTING_DESCRIPTION_CHARS:
+        warn(f"the description is {len(m['description'])} characters. "
+             "Advice only: the sym.bios.is listing takes up to "
+             f"{HOSTING_DESCRIPTION_CHARS}, so shorten it if you want the "
+             "effect hosted there")
     if problems:
         die("; ".join(problems))
 
@@ -1139,7 +1180,39 @@ def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
         if p.get("slot") is None:
             p["slot"] = free.pop(0)             # coefficient slot (fill order)
         p.setdefault("explanation", f"Sets {p['name']}.")
+
+    # _Coe size for this build: cover the highest slot in use, rounded up to
+    # a multiple of 4 words, never below the 16-word floor. Everything that
+    # emits or checks _Coe reads zd2_scaffold.COE_WORDS/COE_BYTES when it
+    # runs, so setting them here is enough. Slots up to 15 keep 16 words, so
+    # such an effect builds byte-identical to before.
+    import zd2_scaffold as _cr
+    need = max(p["slot"] for p in m["params"]) + 1
+    words = max(_cr.COE_WORDS_MIN, (need + 3) // 4 * 4)
+    _cr.COE_WORDS = words
+    _cr.COE_BYTES = words * 4
     return m
+
+
+def mvk_unit(v: int, side: int) -> str:
+    """The MVK form that can carry the constant v.
+
+    MVK on the .L unit takes a 5-bit signed constant (-16..15), on .S a
+    16-bit one. Both take one cycle, and neither site is in the audio path
+    (the Dll entry count and each edit handler's knob index). .L is kept
+    wherever it fits, so an effect with 13 knobs or fewer builds
+    byte-identical to before; .S is used only where .L cannot hold the
+    value (an entry count of 16 or more, a knob index of 16 or more).
+    """
+    return f"MVK.{'L' if -16 <= v <= 15 else 'S'}{side}"
+
+
+def mvk_landmark(v: int, side: int) -> str:
+    """The MVK that mvk_unit picks, as dis6x prints it: the .L form with a
+    decimal constant (MVK.L1 15,A0), the .S form with a 4-digit hex one
+    (MVK.S1 0x0010,A0)."""
+    u = mvk_unit(v, side)
+    return f"{u} 0x{v:04x}" if u.startswith("MVK.S") else f"{u} {v}"
 
 
 # "models": one manifest, one file per pedal model. The list names the
@@ -1348,8 +1421,19 @@ def selftest() -> int:
           refused(dict(gain, target="0x0090", models=["ms-60b+"]),
                   "per_model"))
     check("an unknown model: refused",
-          refused(dict(gain, models=["ms-70cdr+", "ms-200d+"]),
+          refused(dict(gain, models=["ms-70cdr+", "ms-9z+"]),
                   "unknown model"))
+    d2 = {x: m for x, m in expand_models(
+        dict(gain, models=["ms-70cdr+", "ms-200d+"],
+             per_model={"ms-200d+": {"group": "TOOL",
+                                     "filename": "XXGAIN2D"}}))}
+    check("MS-200D+ TOOL is group 6: 06001000, its own filename",
+          d2["ms-200d+"]["id"] == "06001000"
+          and d2["ms-200d+"]["filename"] == "XXGAIN2D"
+          and d2["ms-200d+"]["model"] == "ms-200d+")
+    check("SFX on the MS-200D+ without a per_model group: refused",
+          refused(dict(gain, models=["ms-70cdr+", "ms-200d+"]),
+                  "has no group named SFX"))
     check("a model twice: refused",
           refused(dict(gain, models=["ms-60b+", "MS-60B+"]), "twice"))
     check("per_model for a model not listed: refused",
@@ -1363,6 +1447,99 @@ def selftest() -> int:
           refused(dict(gain, per_model={}), "needs a \"models\" list"))
     check("an empty models list: refused",
           refused(dict(gain, models=[]), "must be a list"))
+
+    # --- more than 10 knobs: the MVK form, the _Coe size, the 8-bit check
+    import zd2_scaffold as cr
+    saved = (cr.COE_WORDS, cr.COE_BYTES)
+
+    def knobs(n, big=()):
+        return dict(gain, params=[
+            {"name": f"K{i}", "max": 300 if i in big else 100, "default": 0}
+            for i in range(1, n + 1)])
+
+    def build(raw):
+        try:
+            return load_manifest(Path("manifest.json"), raw), ""
+        except SystemExit as e:
+            return None, str(e)
+
+    check("MVK: 15 stays .L, 16 goes to .S",
+          mvk_unit(15, 1) == "MVK.L1" and mvk_unit(16, 2) == "MVK.S2")
+    check("MVK landmarks: .L decimal, .S 4-digit hex",
+          mvk_landmark(13, 2) == "MVK.L2 13"
+          and mvk_landmark(18, 1) == "MVK.S1 0x0012")
+    m10, _ = build(knobs(10))
+    check("10 knobs: slots 5..14, _Coe 16 words (unchanged)",
+          m10 is not None and [p["slot"] for p in m10["params"]]
+          == list(range(5, 15)) and cr.COE_WORDS == 16
+          and cr.COE_BYTES == 64)
+    check("10 knobs: entry count MVK.L1 12, last index MVK.L2 11",
+          m10 is not None
+          and "MVK.L1        12,A0" in cr.gen_text_functions(m10)
+          and "MVK.L2        11,B4" in gen_handlers(m10))
+    m13, _ = build(knobs(13))
+    check("13 knobs: _Coe 20 words, entry count still MVK.L1 15",
+          m13 is not None and cr.COE_WORDS == 20
+          and "MVK.L1        15,A0" in cr.gen_text_functions(m13))
+    m16, _ = build(knobs(16))
+    check("16 knobs: slots 5..20, _Coe 24 words / 96 B",
+          m16 is not None and [p["slot"] for p in m16["params"]]
+          == list(range(5, 21)) and cr.COE_WORDS == 24
+          and cr.COE_BYTES == 96)
+    check("16 knobs: entry count MVK.S1 18, index 15 .L, index 16 and 17 .S",
+          m16 is not None
+          and "MVK.S1        18,A0" in cr.gen_text_functions(m16)
+          and "MVK.L2        15,B4" in gen_handlers(m16)
+          and "MVK.S2        16,B4" in gen_handlers(m16)
+          and "MVK.S2        17,B4" in gen_handlers(m16))
+    check("16 knobs: _Coe has 24 words, knob 16 at [20]",
+          m16 is not None and len(gen_coe_words(m16).splitlines()) == 24
+          and "[20] 'K16'" in gen_coe_words(m16))
+    _, err = build(knobs(17))
+    check("17 knobs: refused", "1..16 params" in err)
+    _, err = build(knobs(10, big=(6,)))
+    check("knob 6 max 300: refused (8 bits)",
+          "knob 6" in err and "8 bits" in err)
+    _, err = build(knobs(10, big=(10,)))
+    check("knob 10 max 300: refused (8 bits)", "knob 10" in err)
+    m5, err = build(knobs(10, big=(1, 5)))
+    check("knobs 1 and 5 max 300: fine (12 bits)",
+          m5 is not None and not err)
+    _, err = build(knobs(11, big=(11,)))
+    check("knob 11 max 300: refused (8 bits)",
+          "knob 11" in err and "8 bits" in err)
+    _, err = build(knobs(16, big=(16,)))
+    check("knob 16 max 300: refused (8 bits)", "knob 16" in err)
+    m13b, err = build(knobs(13, big=(9, 13)))
+    check("knobs 9 and 13 max 300: fine (12 bits)",
+          m13b is not None and not err)
+
+    # --- hosting text lengths: advice only, a warning and never a refusal
+    import contextlib
+    import io
+
+    def build_out(raw):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            got, err = build(raw)
+        return got, err, buf.getvalue()
+
+    long_ex = knobs(2)
+    long_ex["params"][0]["explanation"] = "x" * 337
+    got, err, out = build_out(long_ex)
+    check("a 337-character explanation builds, with an advice warning",
+          got is not None and not err and "Advice only" in out
+          and "337 characters" in out)
+    ok_ex = knobs(2)
+    ok_ex["params"][0]["explanation"] = "x" * 200
+    got, err, out = build_out(ok_ex)
+    check("a 200-character explanation: no warning",
+          got is not None and "Advice only" not in out)
+    got, err, out = build_out(dict(knobs(2), description="y" * 1201))
+    check("a 1201-character description builds, with an advice warning",
+          got is not None and not err and "1201 characters" in out)
+    cr.COE_WORDS, cr.COE_BYTES = saved
+
     print(f"selftest: FAIL ({len(fails)} cases)" if fails
           else "selftest: PASS")
     return 1 if fails else 0
@@ -1536,7 +1713,7 @@ def param_default_coeff(p: dict) -> float:
 
 
 def gen_coe_words(m: dict) -> str:
-    # the scaffold's _Coe is 16 words
+    # the scaffold's _Coe: 16 words, or more as load_manifest set it
     import zd2_scaffold
     n_words = zd2_scaffold.COE_WORDS
     coe = [0] * n_words
@@ -1576,6 +1753,7 @@ def gen_handlers(m: dict) -> str:
             tail = CURVE_SMOOTH_TAIL if smoothed else CURVE_DIRECT_TAIL
             out.append((CURVE_HEAD + CURVE_COMPUTE_SECTION + tail).format(
                 pname=p["name"], k=p["index"], slot=p["slot"],
+                mvk2=mvk_unit(p["index"], 2),
                 off=p["slot"] * 4, svc=p["smooth_svc"],
                 rate=p["smooth_hex"] if smoothed else 0,
                 tail_kind=(f"+ HOST-SMOOTHED (ctx word {p['smooth_svc']}, "
@@ -1584,12 +1762,14 @@ def gen_handlers(m: dict) -> str:
         elif p["smooth_hex"] is not None:
             out.append(SMOOTH_HANDLER_TEMPLATE.format(
                 pname=p["name"], k=p["index"], slot=p["slot"],
+                mvk2=mvk_unit(p["index"], 2),
                 pmax=p["max"], scale=f32_hex(1.0 / p["max"]),
                 rate=p["smooth_hex"], off=p["slot"] * 4,
                 svc=p["smooth_svc"]))
         else:
             out.append(HANDLER_TEMPLATE.format(
                 pname=p["name"], k=p["index"], slot=p["slot"],
+                mvk2=mvk_unit(p["index"], 2),
                 pmax=p["max"], scale=f32_hex(1.0 / p["max"])))
         # selector params additionally get a w9 value-display function
         if p.get("values"):
@@ -1603,8 +1783,9 @@ def gen_handlers(m: dict) -> str:
 def handler_landmarks(p: dict) -> tuple:
     """dis6x-normalized landmark instructions for one generated handler
     (direct/smooth/curve variant), used by verify_cleanroom."""
+    mvk = f"{mvk_landmark(p['index'], 2)},B4"
     if p.get("curve") == "stock_vol":
-        frags = (f"MVK.L2 {p['index']},B4",
+        frags = (mvk,
                  "INTSP.L1 A4,A7", "CMPLT.L1 A4,A8,A0",
                  "MVKH.S1 0x3c4c0000,A3",     # 1/80
                  "MVKH.S1 0x42a00000,A3",     # 80.0f
@@ -1618,14 +1799,14 @@ def handler_landmarks(p: dict) -> tuple:
                             "ADD.L1 A6,A5,A4", "BNOP.S2X A1,5")
         return frags + (f"STW.D1T1 A9,*+A6[{p['slot']}]", "BNOP.S2X A1,4")
     if p["smooth_hex"] is not None:
-        return (f"MVK.L2 {p['index']},B4",
+        return (mvk,
                 f"LDW.D2T2 *+B5[{p['smooth_svc']}],B0",
                 f"MVK.S1 0x{p['slot'] * 4:04x},A5",
                 "ADD.L1 A6,A5,A4",
                 f"MVKH.S1 0x{p['smooth_hex'] & 0xFFFF0000:08x},A3",
                 "INTSP.L1 A4,A0", "MPYSP.M1 A0,A3,A0",
                 "BNOP.S2X A1,5")
-    return (f"MVK.L2 {p['index']},B4",
+    return (mvk,
             f"STW.D1T1 A0,*+A6[{p['slot']}]",
             "CALLP.S2 __call_stub", "INTSP.L1 A4,A0",
             "MPYSP.M1 A0,A3,A0", "BNOP.S2X A1,4")
@@ -1740,10 +1921,10 @@ def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
                 and not l.strip().endswith(":"))
         text_cap += 4 * n + 256
     if m["kernel_section"] == "text":
-        text_cap += 24576                     # big-kernel budget: .audio stays
-                                              # at 0x7800 (30,720 B), so .text
-                                              # stays below it even with the
-                                              # 10 params the build takes
+        text_cap += 28672                     # big-kernel budget; .audio stays
+        text_cap = min(text_cap, AUDIO_ADDR)  # at 0x7800 (30,720 B) and .text
+                                              # never reaches it (the linker's
+                                              # CODE region ends there too)
     assert text["sh_addr"] == 0 and text["sh_size"] <= text_cap, \
         f".text at {text['sh_addr']:#x}, {text['sh_size']} B (cap {text_cap})"
     report.append(f"sections: {sorted(alloc)}; .text {text['sh_size']} B")
@@ -1821,9 +2002,9 @@ def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
     report.append(f"imageinfo: {{{pic_w},{pic_h},->pic}} + zero tail; "
                   f"pic blank ({pic_bytes} B, generic geometry)")
 
-    # --- ROM coefficient defaults (16 words, the 12-param maximum;
-    # EVERY unassigned slot must be 0, which subsumes the reserved
-    # [0]/[1]/[4] check)
+    # --- ROM coefficient defaults (at least 16 words, more when a slot
+    # above 15 is in use; EVERY unassigned slot must be 0, which subsumes
+    # the reserved [0]/[1]/[4] check)
     coe = struct.unpack_from(f"<{cr.COE_WORDS}I", const,
                              symtab[f"_Fx_SFX_{s}_Coe"] - cbase)
     assigned = {p["slot"] for p in m["params"]}
@@ -1866,7 +2047,7 @@ def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
     (builddir / f"{m['filename']}.text.dis").write_text("\n".join(stream) + "\n")
     body = "\n".join(stream)
     landmarks = {
-        f"Dll_{s}": [f"MVK.L1 {2 + len(m['params'])},A0",
+        f"Dll_{s}": [f"{mvk_landmark(2 + len(m['params']), 1)},A0",
                      "STB.D1T1 A0,*+A4[0]", "STW.D1T2 B0,*+A4[1]",
                      "STW.D1T1 A1,*+A4[3]"],
         f"Fx_SFX_{s}_init": ["MVK.S2 0x00ac,B4",
@@ -2324,8 +2505,10 @@ def build_effect(m: dict, mpath: Path, builddir: Path) -> None:
     print("== 4. assemble + link + pack (from-scratch container) ==")
     # The container the blob gets packed into is synthesized from scratch:
     # the three undecoded header fields ship zeroed (hardware-proven; see
-    # tools/zd2_from_scratch.py), so nothing from a stock effect file enters
-    # the build.
+    # tools/zd2_from_scratch.py), except the three bytes @122 of an MS-60B+
+    # or MS-200D+ build, which carry the stock value for the effect's kind
+    # (MODEL_CATEGORY_TAGS). Apart from that value, nothing from a stock
+    # effect file enters the build.
     import zd2_from_scratch
     template = builddir / f"{fname}_template.ZD2"
     template.write_bytes(zd2_from_scratch.build_template(
@@ -2384,7 +2567,9 @@ def build_effect(m: dict, mpath: Path, builddir: Path) -> None:
         "- CLEAN-ROOM build: the code blob contains NO "
         "Zoom-authored code, and the container, icon, text and params are "
         "yours (the container is synthesized from scratch; the three "
-        "undecoded header fields ship zeroed, hardware-proven). "
+        "undecoded header fields ship zeroed, hardware-proven, except the "
+        "three bytes at offset 122 of an MS-60B+ or MS-200D+ build, which "
+        "carry the stock value for the effect's kind). "
         "MIT-shareable ONCE hardware-validated. "
         "See docs/ip-and-licensing.md.\n")
     dis_files = (f"- `{rel}/{fname}.text.dis`: full generated .text "

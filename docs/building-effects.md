@@ -51,10 +51,14 @@ No stock effect file is needed, and none ships here.
                              // playground build with an XX filename does
                              // not need it.
   "model": "ms-70cdr+",      // the pedal model the file is for: ms-70cdr+
-                             // (the default), ms-50g+, ms-60b+ or ms-80ir+. See
+                             // (the default), ms-50g+, ms-60b+, ms-80ir+
+                             // or ms-200d+. See
                              // "Building for a pedal model" below. An
                              // optional "target": "0x0200" line is
-                             // explained there too.
+                             // explained there too. To build for all
+                             // five pedals from one manifest, use
+                             // "models" instead: see "One build file
+                             // for several models".
   "version": "1.00",
   "display": "MY EFFECT",    // the text drawn on the icon. The name field is
                              // NOT what the pedal shows you.
@@ -77,8 +81,13 @@ No stock effect file is needed, and none ships here.
 }
 ```
 
-One to ten knobs, in UI order (the pedal pages 4 knobs across up to 3
-pages). The build hands the knobs coefficient slots 5 to 14 in order; it keeps
+One to 16 knobs, in UI order (the MS-70CDR+ shows 4 knobs to a page, so 16
+knobs fill 4 pages). Knobs 6 to 8, 10 to 12 and 14 to 16 need a max of 255
+or less, because a saved patch keeps only 8 bits of their value (the section
+"What a saved patch keeps" in [zd2-abi.md](zd2-abi.md)), and the build
+refuses a larger max there. A knob that needs a larger range belongs at knob
+1 to 5, 9 or 13.
+The build hands the knobs coefficient slots 5 to 20 in order; it keeps
 slots 2 and 3 out of that order on purpose, because the pedal firmware writes
 a zero into slot 3 every time the tuner closes (a knob living there would
 silently lose its setting after any tuner use) and slot 2 is the stock
@@ -99,6 +108,25 @@ the stock effects live (apart from the old page `07000f07`-`07000fff`,
 which it still takes as playground ids). A manifest without an `author` line is a playground
 build: its id must be a playground id and its filename must start with
 `XX`.
+
+### Text lengths for hosting (advice)
+
+This part is advice, not a requirement. An effect with longer texts builds
+and works on the pedal. If you'd like your effect hosted on sym.bios.is,
+though, these are the longest texts its listing takes today, and a longer
+one has to be shortened before the effect goes up:
+
+* each knob's `explanation`: 200 characters
+* the effect's `description`: 1200 characters
+
+The build prints a note when a text is longer, and carries on. The listing
+shows these texts to players, so I'd write them for a player: what the knob
+does and how it sounds, rather than file names, code names or dates.
+
+The limits the build does enforce are the ones the pedal itself needs: an
+effect name of 10 characters or less, a knob name of 12 or less, a value
+label of 7 or less (the screen shows about 5 unless the knob is selected),
+and plain ASCII throughout.
 
 ### Building for a pedal model
 
@@ -129,33 +157,35 @@ files had the two values set by hand after the build. A file from this
 (firmware 1.10) with `pedal_diy.py`, read back byte-identical, used in the
 current patch and heard working, and uninstalled.
 
-`0x0290` also has bit `0x0080` set, the bit every stock effect of the other
-three models has, so the target alone does not keep such a file off them;
-the group check does: none of the other three has a TOOL (`06`) category
-(it is MODULATION there), an AMP, or an AMBIENCE, so the installer refuses
-`XXGAIN80` on them. To make the target itself say so, add
+`0x0290` also has bit `0x0080` set, the bit every stock effect of the
+MS-50G+, MS-60B+ and MS-70CDR+ has, so the target alone does not keep such a
+file off them; the group check does: none of those three has a TOOL (`06`)
+category (it is MODULATION there), an AMP, or an AMBIENCE, so the installer
+refuses `XXGAIN80` on them. To make the target itself say so, add
 `"target": "0x0200"` next to the `model` line: the build writes that target
 word instead, and the installer refuses the file on any other model. A
 `target` line must keep the model's own bit (`0x0200` for the MS-80IR+,
-`0x0080` for the others), or the build refuses the manifest. No file with
+`0x0100` for the MS-200D+, `0x0080` for the others), or the build refuses
+the manifest. No file with
 target `0x0200` from this builder has been installed on a pedal yet.
 
 The MS-60B+ gets its own file too: `"model": "ms-60b+"` writes target
-`0x00a0` and that pedal's category names. Its numbering matches the guitar
-pedals up to MODULATION (`06`) and differs after it: DYNAMICS (`01`), FILTER
+`0x00a0` and that pedal's category names. Its numbering matches the MS-50G+
+and MS-70CDR+ up to MODULATION (`06`) and differs after it: DYNAMICS (`01`), FILTER
 (`02`), DRIVE (`03`), PREAMP (`04`), BASS AMP (`05`), MODULATION (`06`),
 PITCH SHIFT (`07`), SYNTH (`08`), SFX (`09`), DELAY (`0a`), REVERB (`0b`).
-An effect filed under SFX on a guitar pedal (`07`) is therefore `09` here.
+An effect filed under SFX on an MS-50G+ or MS-70CDR+ (`07`) is therefore `09` here.
 For this model the build also fills the three header bytes at offset 122,
-which every other build leaves zero, with the value the stock files carry for
-the effect's kind: `3d258e` DYNAMICS, `6b1687` FILTER, `ae0158` DRIVE,
+which the builds for the MS-50G+, MS-70CDR+ and MS-80IR+ leave zero, with the
+value the stock files carry for the effect's kind: `3d258e` DYNAMICS, `6b1687` FILTER, `ae0158` DRIVE,
 `f80040` BASS AMP, `ff8c00` MODULATION, `ffe500` SYNTH and SFX, `b2db11`
 DELAY, `1b9850` REVERB. PREAMP and PITCH SHIFT stay zero: the stock files in
 each of those two categories carry two different values. [effects/gain-ms60b](../effects/gain-ms60b/manifest.json) is the
 gain example built that way: id `09001000`, file `XXGAIN60`.
 The value is there to match Zoom's own files, not because a pedal was seen to
-need it: on each of the four MS Plus models, a gain build with these three
-bytes zeroed and the same build with the stock value behaved the same (the
+need it: on each of the MS-50G+, MS-60B+, MS-70CDR+ and MS-80IR+, a gain
+build with these three bytes zeroed and the same build with the stock value
+behaved the same (the
 same install, browser group, screen text and Level figures; the icon was not
 compared on the MS-70CDR+ and the MS-80IR+).
 What is behind the MS-60B+ values: they are the values in Zoom's own MS-60B+
@@ -164,20 +194,50 @@ amps among them, carry `0x0080`). The `XXGAIN60` example has been installed
 on an MS-60B+ (firmware 1.20) with `pedal_diy.py`, read back byte-identical,
 used in the current patch with its Level measured (3.6 dB left and 3.5 dB
 right between Level 80 and 100), and uninstalled. That is one file in the SFX group; the other ten
-groups have not been run there. Every model not listed here is refused.
+groups have not been run there.
+
+The MS-200D+ gets its own file too: `"model": "ms-200d+"` writes target
+`0x0100`, the value every stock MS-200D+ effect carries, and that pedal's
+category names. It has six categories: BOOSTER (`01`), OVERDRIVE (`02`),
+DISTORTION (`03`), FUZZ (`04`), PREAMP (`05`) and TOOL (`06`). Its stock
+files also put six files, `CMNDRV0` to `CMNDRV5`, in a group `1d` (other
+stock effects appear to name them by id); the build refuses that group. A utility effect such as a gain goes
+under TOOL, where the pedal keeps its noise gate and EQs.
+[effects/gain-ms200d](../effects/gain-ms200d/manifest.json) is the gain
+example built that way: id `06001000`, file `XXGAIN2D`. `0x0100` has
+neither `0x0080` nor `0x0200`, so the installer refuses such a file on the
+other four models. The build fills the three bytes at offset 122 for three of the
+groups: `ae0158` DISTORTION and `f80040` PREAMP, the values their stock files
+carry, and `3d258e` TOOL. The stock TOOL files carry two values, `3d258e` on
+the noise gate and the noise reduction and `6b1687` on the EQs; a TOOL file
+carrying `3d258e` showed the noise gate's colour on an MS-200D+. The other
+three groups stay zero, which has not been tried on that pedal.
+What is behind the MS-200D+ values: effects built with target `0x0100` have
+been installed and played on an MS-200D+ (firmware 1.20) with tools not in
+this repository, among them that TOOL file. The `XXGAIN2D` example has
+been installed with `pedal_diy.py`, played and uninstalled on an MS-200D+
+(firmware 1.20), where Level 80 measured unity and 100 measured +3.5 dB.
+Every model not listed here is refused.
 
 ### One build file for several models
 
 Instead of one manifest per model, a `models` list builds a file for each
-model in one go:
+model in one go. Build for all five pedals from the start, even if you own
+only one of them:
 
 ```json
 "id": "07001000",
-"models": ["ms-70cdr+", "ms-60b+", "ms-80ir+"],
+"models": ["ms-70cdr+", "ms-60b+", "ms-80ir+", "ms-200d+"],
 "per_model": {
-  "ms-80ir+": {"group": "TOOL"}
+  "ms-80ir+": {"group": "TOOL"},
+  "ms-200d+": {"group": "TOOL"}
 }
 ```
+
+That makes four files for five pedals, because the MS-50G+ uses the
+MS-70CDR+ file. The two `TOOL` lines are there because the MS-80IR+ and the
+MS-200D+ have no SFX category. Say in your README which pedals you have
+tested on, and with which firmware.
 
 The id is written for the first model in the list, so its top byte names a
 group there (`07`, SFX, on the MS-70CDR+). For every other model the build
@@ -187,7 +247,8 @@ MS-60B+, so the file for that pedal gets id `09001000`. This follows the
 recommendation in "One effect on several models" in
 [effect-ids.md](effect-ids.md): a separate id on each model where the group
 number differs, the same id where it does not. A model with no group of that
-name, such as the MS-80IR+, which has no SFX, needs a `per_model` line that
+name, such as the MS-80IR+ or the MS-200D+, which have no SFX, needs a
+`per_model` line that
 names one of its own groups; without it the build refuses, and it never picks
 a group by itself. `per_model` can also give a model its own `filename`,
 `description` or `target`. `model` and a top-level `target` cannot be used
@@ -213,12 +274,12 @@ clone (`tools-pedal/patches/zoom-zt2-group.patch`). A manifest for a single
 model can do the same with `"group"`, the header group as a number, for
 example `"model": "ms-60b+", "id": "07001000", "group": 9`. Such a file has
 been installed and uninstalled on an MS-70CDR+ and an MS-50G+ only; on the
-MS-60B+ and the MS-80IR+ it has not been tried.
+MS-60B+, the MS-80IR+ and the MS-200D+ it has not been tried.
 
 Each model's files go to `build/<model>/`, for example
 `build/ms-60b+/XXGAIN.ZD2`. The MS-70CDR+ file also serves the MS-50G+, as
 above. [effects/gain-models](../effects/gain-models/manifest.json) builds the
-three gain examples this way, with their own file names and descriptions, and
+MS-70CDR+, MS-60B+ and MS-80IR+ gain examples this way, with their own file names and descriptions, and
 the files come out byte-identical to the ones the three single-model
 manifests build.
 
@@ -226,14 +287,16 @@ About `dspload`: every effect declares a DSP load number, and the pedal trusts
 it completely. It sums the DECLARED values of a patch and refuses to add an
 effect that would exceed its budget, without ever measuring what your effect
 really costs. So declare an honest number. A trivial gain or utility effect
-declares 8, which is what stock effects of that size declare.
+declares 8, which is what stock effects of that size declare. How to check
+the number on a pedal: "The DSP load" in
+[sharing-effects.md](sharing-effects.md).
 
 The less common keys:
 
 | Key | What it does |
 |---|---|
 | values: ["A", "B"] | (on a param) Makes the knob a selector: the pedal renders these labels instead of an integer. 5 chars or less displays fully. The wfsplit/wfswap/wfmerge manifests show it in use. |
-| kernel_section: "text" | Put the kernel in .text instead of the 1472-byte .audio section. For big kernels. Stock-precedented: the big stock reverbs run entirely from .text. Budget 24 KB, which keeps the code below the .audio section at 0x7800 (30,720 bytes) even with ten knobs, the most the build takes. |
+| kernel_section: "text" | Put the kernel in .text instead of the 1472-byte .audio section. For big kernels. Stock-precedented: the big stock reverbs run entirely from .text. Budget 28 KB for your kernel, plus the build's own code: 768 bytes, 128 per knob and 96 per knob with a curve. The code never reaches the .audio section at 0x7800 (30,720 bytes): the build refuses a larger .text, whatever the knob count. |
 | allow_stack: true | Let the kernel use the stack and callee-saved registers. Stock-precedented. Calls are still banned, and this needs opt_for_space: null, because any -ms level makes the compiler CALL a save helper. |
 | opt_for_space: 3 | The default. Plain -O2 (null) unrolls hard, and a kernel can quintuple in size and blow the .audio budget. |
 | init_edit_calls: true | The default. Keep it. Init calls every edit handler, which is how your knob values survive the init re-run the firmware does on EVERY chain edit. Without it, knobs silently revert to defaults whenever the user edits the chain. |
@@ -272,9 +335,21 @@ build adds nothing to your frames: no border, no `display` text, no badge.
 A DIY badge, if you want one, is part of your artwork. REPORT.md names the
 files it used.
 
-In the edit view the pedal draws its own knobs over the upper part of the
-large frame. Zoom's icons are drawn as a stompbox with a row of four knobs
-in that band, so the drawn knobs and the pedal's knobs coincide.
+The pedal shows your icon in two places, the edit screen and the effect
+browser, and it draws on top of it. Look at both before you share the
+effect: an icon that sits right on the edit screen can still come out
+off-centre in the browser.
+
+* In the edit view the pedal draws its own row of four knobs across the
+  upper part of the large frame. Zoom's icons are drawn as a stompbox with
+  its knobs in that band, so the drawn knobs and the pedal's knobs coincide.
+  If your icon is a picture, keep that part plain and put the name near the
+  bottom.
+* If your effect has the footswitch toggle (see
+  [Footswitch](#footswitch-momentary-unlatch-mode) below), set it to
+  UNLATCH and look again. The pedal then draws a band with the word TRIGGER
+  across the lower part of the icon. Make sure the name can still be read.
+  On such an icon, the middle is the place for the name.
 
 **Dark designs.** About a third of Zoom's icons are dark pedals: a black
 body with white knobs and text. Their icon files carry a flag (the 16-bit
@@ -347,7 +422,8 @@ the pre-footswitch pipeline.
 On the pedal: at LATCH the footswitch is completely normal, including the
 hold-for-tuner shortcut. At UNLATCH the effect is ON only while pressed, the
 tuner shortcut is suppressed (the manual documents that), and the pedal
-draws its own UNLATCH banner across the icon. The defaults reproduce plain
+draws a band with the word TRIGGER across the lower part of the icon (seen
+on the MS-70CDR+, MS-60B+ and MS-80IR+). The defaults reproduce plain
 latching, so shipping the toggle on an existing effect changes nothing
 until the player selects UNLATCH.
 

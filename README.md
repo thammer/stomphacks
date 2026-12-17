@@ -5,7 +5,8 @@ the Zoom MS Plus series pedals. You write the effect in C, the pipeline here
 compiles it and packs it into a ZD2 effect file (the container format the MS Plus
 pedals load), and you install it on your pedal over USB-MIDI. It was worked out
 and first hardware-tested on an MS-70CDR+; the tools and the gain example have
-also run on an MS-50G+, an MS-60B+ and an MS-80IR+. Impulse responses are
+also run on an MS-50G+, an MS-60B+, an MS-80IR+ and an MS-200D+. Impulse
+responses are
 not handled yet, on any pedal.
 
 WARNING: a broken effect saved into a patch can brick your pedal, and no way to
@@ -24,9 +25,10 @@ The fourth fixed a build that failed when the project sits deep in a folder
 tree. The fifth added the MS-80IR+ and the MS-60B+ as build targets, and
 more checks in the installer before it writes anything to a pedal. The sixth
 let the tools handle an effect whose group byte differs from the top byte of
-its id. This release documents the instance[3] buffer, the large memory
-block every effect gets for delay lines, reverbs and other large data, with
-the rules that keep it from crashing the pedal.
+its id. The seventh documented the instance[3] buffer, the large memory
+block every effect gets for delay lines, reverbs and other large data. This
+release adds the MS-200D+ as a build target, takes up to 16 knobs and 28 KB
+of code per effect, and has a new guide to sharing an effect.
 
 The effect is `effects/gain/`: a level trim with a single knob (80 on the knob is
 unity gain, 100 is +3.5 dB, on the same curve as a stock Zoom VOL knob). It is
@@ -39,8 +41,8 @@ It is built clean-room, and the build is self-contained: the pipeline
 generates the whole DSP blob from its own assembly and synthesizes the ZD2
 container and the icon from scratch, so nothing from a stock Zoom file enters
 the build and the result is yours to share. (One exception: a build for the
-MS-60B+ carries the three-byte category value the stock files use for the
-effect's kind.) See
+MS-60B+ or the MS-200D+ carries the three-byte category value the stock files
+use for the effect's kind.) See
 [docs/ip-and-licensing.md](docs/ip-and-licensing.md).
 
 The routing family is `effects/wfsplit/`, `effects/wfswap/` and
@@ -58,6 +60,33 @@ the split/swap/merge family). The container format facts behind the build
 live in [docs/zd2-format.md](docs/zd2-format.md).
 
 New in this release:
+
+* **The MS-200D+.** `"model": "ms-200d+"` builds for it, and the installer
+  takes such a file on an MS-200D+ only. The example is
+  `effects/gain-ms200d/` (`XXGAIN2D`), the gain under TOOL, tested on an
+  MS-200D+ (firmware 1.20). See "Building
+  for a pedal model" in [docs/building-effects.md](docs/building-effects.md).
+  On an MS-200D+, check AUTO SAVE in the pedal's menu yourself
+  ([SAFETY.md](SAFETY.md)).
+* **`--skip-model-check` keeps one refusal.** A file whose group the
+  connected model does not have is refused even with the flag, because the
+  install would add a section to the pedal's effect list that an uninstall
+  leaves behind.
+* **Up to 16 knobs**, up from 10. Knobs 6 to 8, 10 to 12 and 14 to 16 need a
+  max of 255 or less, because a saved patch keeps only 8 bits of their
+  value. Tested with a 16-knob effect on an MS-70CDR+ (firmware 1.20). See
+  the manifest section of [docs/building-effects.md](docs/building-effects.md).
+* **Bigger kernels again.** An effect built with `"kernel_section": "text"`
+  may have 28 KB of code for its kernel, up from 24 KB, plus the build's own
+  code for the knobs. All of it still ends below the .audio section at
+  0x7800 (30,720 bytes). Tested with 29,632 bytes of code in all, on an
+  MS-70CDR+ (firmware 1.20). See the `kernel_section` row in
+  [docs/building-effects.md](docs/building-effects.md).
+* **[docs/sharing-effects.md](docs/sharing-effects.md)**: what to settle
+  before the first release of an effect, how to test it, and a short list
+  to check before asking for hosting on sym.bios.is.
+
+New in the seventh release:
 
 * **The instance[3] buffer.** "The instance[3] buffer" in
   [docs/zd2-abi.md](docs/zd2-abi.md): how an effect finds its large memory
@@ -199,10 +228,12 @@ effects at https://sym.bios.is.
 You need:
 
 * A Zoom MS Plus pedal. The tools were worked out on an MS-70CDR+ and have also
-  run on an MS-50G+ (firmware 1.40), an MS-80IR+ (firmware 1.10) and an
-  MS-60B+ (firmware 1.20). Which pedals an effect has run on is said where
-  that effect is described above: the MS-80IR+ gain example has run on the
-  MS-80IR+ only, and the MS-60B+ gain example on the MS-60B+ only.
+  run on an MS-50G+ (firmware 1.40), an MS-80IR+ (firmware 1.10), an
+  MS-60B+ (firmware 1.20) and an MS-200D+ (firmware 1.20). Which pedals an
+  effect has run on is said where that effect is described above: the
+  MS-80IR+ gain example has run on the MS-80IR+ only, the MS-60B+ gain
+  example on the MS-60B+ only, and the MS-200D+ gain example on the MS-200D+
+  only.
 * TI C6000 Code Generation Tools 8.5.0 (the `cl6x` compiler), free from Texas
   Instruments. The build finds it in the standard install folder of your
   system, `/Applications/ti` on a Mac, `/opt/ti` or `~/ti` on Linux,
@@ -326,6 +357,8 @@ The commands, in order, one at a time, checking each result before the next:
   firmware: the entry points, the coefficient and state layout, the audio bus.
 * [docs/effect-ids.md](docs/effect-ids.md) - picking an effect ID and filename
   that collide with nobody.
+* [docs/sharing-effects.md](docs/sharing-effects.md) - before you share an
+  effect: what to settle early, how to test it, and the list for hosting.
 * [docs/ip-and-licensing.md](docs/ip-and-licensing.md) - what this repo will
   never contain, and what you can and cannot share.
 * [CONTRIBUTING.md](CONTRIBUTING.md) - how pull requests are reviewed, AI-assisted
@@ -343,8 +376,9 @@ policy is in [docs/ip-and-licensing.md](docs/ip-and-licensing.md).
 * Three container fields are still undecoded: a 73-byte flag block at
   offset 16, a 3-byte category tag at offset 122, and the 16-byte trailer at
   the end of the file. Builds ship all three zeroed, except that an MS-60B+
-  build sets the category tag. That is hardware-proven to load and run for a
-  simple effect like the gain, on all four MS Plus models. The category tag
+  or MS-200D+ build sets the category tag. That is hardware-proven to load
+  and run for a simple effect like the gain, on the MS-50G+, MS-60B+,
+  MS-70CDR+, MS-80IR+ and MS-200D+. The category tag
   had a closer test: on the MS-50G+, MS-60B+, MS-70CDR+ and MS-80IR+, a gain
   build with the tag zeroed and the same build with the stock value for its
   group (`ffe500` for SFX, `6b1687` for TOOL on the MS-80IR+) behaved the

@@ -36,10 +36,11 @@ is the safe side of that line. Keep every script in it there: local files only.
   `zd2_make_effect.py` calls it; you do not run it directly.
 * `zd2_from_scratch.py`: synthesizes the ZD2 container and the ZIC icon from
   scratch, so the build needs no stock effect file at all. The three undecoded
-  container header fields ship zeroed (hardware-proven to load and run), and
-  the rest of the header follows the stock corpus exactly: the constant 120 at
-  offset 4 (it is not a file length) and the target word of the manifest's
-  model (0x0090, 0x00a0 or 0x0290). Its `verify_envelope()`
+  container header fields ship zeroed (hardware-proven to load and run; an
+  MS-60B+ or MS-200D+ build carries the stock category value in one of them),
+  and the rest of the header follows the stock corpus exactly: the constant
+  120 at offset 4 (it is not a file length) and the target word of the
+  manifest's model (0x0090, 0x00a0, 0x0290 or 0x0100). Its `verify_envelope()`
   asserts those invariants plus a valid checksum and a clean section layout on
   every finished build, and the installer refuses to upload a file that fails
   them, so a malformed container stops at your desk, not on the pedal.

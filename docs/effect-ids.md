@@ -74,7 +74,9 @@ zoom-explorer, ZoomDevice.ts, getCategoryNameFromID().
 | 0f | - | - | - | AMBIENCE | - |
 | 1d | - | - | - | - | DRIVE |
 
-A dash means that no stock effect on that model uses the group. On the
+A dash means that no stock effect on that model uses the group. Group
+`1d` on the MS-200D+ holds six shared stock files (`CMNDRV0` to `CMNDRV5`),
+not effects you pick, and the build refuses it on the MS-200D+. On the
 MS-70CDR+ an effect of your own can still use DRIVE (`03`) or PREAMP (`04`),
 as on the MS-50G+: the pedal then shows a new column for that group in its
 effect browser. The names are
@@ -97,7 +99,7 @@ the manifest's `models` line, and it writes one file per model with that
 model's group number as the id's top byte (see "One build file for several
 models" in [building-effects.md](building-effects.md)). The gain examples
 follow it: `XXGAIN` is `07001000`, `XXGAIN60` is
-`09001000`, `XXGAIN80` is `06001000`. Two reasons. It is Zoom's own
+`09001000`, `XXGAIN80` and `XXGAIN2D` are `06001000`. Two reasons. It is Zoom's own
 convention: in every stock file the id's top byte is the group. And older
 copies of zoom-zt2, and other software built on the same assumption, read the
 id's top byte as the group, so a file whose id and header disagree is misread
@@ -158,7 +160,8 @@ people.
    stay in the playground, with the SFX group byte `07` for the MS-70CDR+, at
    `07001000` (DIY Gain), `07001010` (WfSplit), `07001020` (WfMerge),
    `07001030` (WfSwap) and `07001050` (Icon Gain); `XXGAIN6` reuses
-   `07001000` with group byte `06`. Copy the gain folder,
+   `07001000` with group byte `06`, and the MS-60B+, MS-80IR+ and MS-200D+
+   builds of the gain change only the top byte. Copy the gain folder,
    and before you distribute, change the id to one in your own range and the
    `author` in the manifest to you.
 

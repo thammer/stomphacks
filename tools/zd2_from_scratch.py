@@ -6,7 +6,8 @@ TAG + u32 length + payload. The fixed header's non-identity fields follow
 the stock corpus exactly: offset 4 carries the constant 120 (it is never a
 file length) and offset 12 the target bitfield, which depends on the pedal
 model the effect is built for (MODEL_TARGETS below: 0x0090 for the MS-50G+
-and MS-70CDR+, 0x00a0 for the MS-60B+, 0x0290 for the MS-80IR+). The group
+and MS-70CDR+, 0x00a0 for the MS-60B+, 0x0290 for the MS-80IR+, 0x0100 for
+the MS-200D+). The group
 name string at offset 111 depends on the model too (MODEL_GROUP_NAMES).
 Three further fields have undecoded meaning:
 
@@ -17,8 +18,8 @@ Three further fields have undecoded meaning:
     unknown5 trailer 16 bytes   not covered by the CRC
 
 This tool ships @16 and the trailer ZEROED, and @122 zeroed too except in a
-build for the MS-60B+, which carries the stock value for the effect's kind
-(MODEL_CATEGORY_TAGS). The all-zero configuration is hardware-proven: an
+build for the MS-60B+ or the MS-200D+ in a group MODEL_CATEGORY_TAGS lists,
+which carries the stock value for the effect's kind. The all-zero configuration is hardware-proven: an
 effect with all three fields zeroed loads, runs, takes knob edits, bypasses
 and survives chain edits on an MS-70CDR+ (firmware 1.20). Proven for a simple
 SFX-class effect; other effect classes are extrapolation until tested. The
@@ -27,8 +28,8 @@ zeroed tag. One cosmetic caveat: Guitar Lab may not list such an effect in its
 browser and may show a blank icon in its edit window (params still editable
 there), and that may be true of any DIY effect, not just zeroed ones.
 
-Apart from the three @122 bytes of an MS-60B+ build (a value from a nine-row
-table, one per kind of effect), a built container carries no bytes from any
+Apart from the three @122 bytes of an MS-60B+ or MS-200D+ build (a value
+from a nine-row table, one per kind of effect), a built container carries no bytes from any
 Zoom file at all; see docs/ip-and-licensing.md.
 
 tools/zd2_make_effect.py uses build_template() from here to synthesize the
@@ -84,11 +85,15 @@ from model_groups import MODEL_GROUP_NAMES  # noqa: E402
 #                               the 0x0080 bit the installer requires
 #   ms-60b+             0x00a0  84 of the 98 stock MS-60B+ files (the other
 #                               14, the bass amps among them, carry 0x0080)
+#   ms-200d+            0x0100  all 213 stock MS-200D+ files: its own bit,
+#                               without 0x0080. Effects built with it have
+#                               installed and run on one MS-200D+ (fw 1.20)
 MODEL_TARGETS = {
     "ms-50g+":   0x0090,
     "ms-70cdr+": 0x0090,
     "ms-80ir+":  0x0290,
     "ms-60b+":   0x00a0,
+    "ms-200d+":  0x0100,
 }
 # The three bytes at offset 122, per model and group: the value the stock
 # files of that model carry for the group. The stock files use nine values,
@@ -99,10 +104,18 @@ MODEL_TARGETS = {
 # lists the groups whose stock files carry ONE value (SFX: five files, a
 # sixth carries 00 00 00). PREAMP and PITCH SHIFT are left out: their stock
 # files carry two values.
+# The MS-200D+ row: DISTORTION (3) and PREAMP (5), whose stock files carry
+# one value each, and TOOL (6), whose stock files carry two (6b1687 on the
+# five EQs, 3d258e on the noise gate and the noise reduction): a TOOL build
+# carries 3d258e, and a TOOL file carrying it showed the noise gate's colour
+# on an MS-200D+. BOOSTER (1), OVERDRIVE (2) and FUZZ (4) get 00 00 00: their
+# stock files carry ae0158 as well, but the row keeps to the three groups
+# builds were made in for that pedal, and a zero tag there is not tried.
 MODEL_CATEGORY_TAGS = {
     "ms-60b+": {1: "3d258e", 2: "6b1687", 3: "ae0158", 5: "f80040",
                 6: "ff8c00", 8: "ffe500", 9: "ffe500", 10: "b2db11",
                 11: "1b9850"},
+    "ms-200d+": {3: "ae0158", 5: "f80040", 6: "3d258e"},
 }
 DEFAULT_MODEL = "ms-70cdr+"
 # The default model's table under the old name.
@@ -121,7 +134,11 @@ MODEL_OWN_BIT = {
     "ms-60b+":   0x0080,
     "ms-70cdr+": 0x0080,
     "ms-80ir+":  0x0200,
+    "ms-200d+":  0x0100,
 }
+# The bits of which a target must carry at least one, as the installer
+# requires: the union of MODEL_OWN_BIT.
+TARGET_ANY_MODEL_BIT = 0x0080 | 0x0200 | 0x0100
 
 
 def model_target(model: str = DEFAULT_MODEL,
@@ -308,7 +325,7 @@ def verify_envelope(raw: bytes, model: Optional[str] = None,
     "one_id", or its own "group"); the file must carry exactly it. Without
     it the file's group byte must equal its id's top byte.
 
-    The target must have bit 0x0080 or bit 0x0200 set, as the installer
+    The target must have bit 0x0080, 0x0200 or 0x0100 set, as the installer
     requires; for a model with no MODEL_OWN_BIT row that is a warning
     (target_warnings), not an error.
 
@@ -329,9 +346,9 @@ def verify_envelope(raw: bytes, model: Optional[str] = None,
                         % int.from_bytes(raw[4:8], "little"))
         if int.from_bytes(raw[8:12], "little") != crc32_zd2(raw):
             errs.append("checksum does not validate")
-        if not int.from_bytes(raw[12:16], "little") & (0x0080 | 0x0200):
-            msg = ("target 0x%04x has neither bit 0x0080 nor bit 0x0200, "
-                   "so the installer refuses it"
+        if not int.from_bytes(raw[12:16], "little") & TARGET_ANY_MODEL_BIT:
+            msg = ("target 0x%04x has none of the bits 0x0080, 0x0200 and "
+                   "0x0100, so the installer refuses it"
                    % int.from_bytes(raw[12:16], "little"))
             (warns if unruled else errs).append(msg)
         if model is not None:
@@ -692,7 +709,8 @@ def selftest() -> int:
              and refused(lambda: model_target("ms-80ir+", 0x10200))),
             ("a model the installer has no rule for gets a warning",
              target_warnings("ms-80ir+") == []
-             and len(target_warnings("ms-200d+")) == 1)):
+             and target_warnings("ms-200d+") == []
+             and len(target_warnings("ms-9z+")) == 1)):
         print(f"      {'PASS' if good else 'FAIL'}: {label}")
         ok &= good
 
@@ -741,6 +759,56 @@ def selftest() -> int:
              and not env_refused(retag(f60, bytes(3)), None)
              and env_refused(retag(f70, bytes.fromhex("6b1687")),
                              "ms-70cdr+"))):
+        print(f"      {'PASS' if good else 'FAIL'}: {label}")
+        ok &= good
+
+    # --- the MS-200D+: its own target bit, group table and @122 tags ---------
+    t200 = build_template(name="T200", eid=0x06001000, model="ms-200d+")
+    d200 = build_template(name="D200", eid=0x03001000, model="ms-200d+")
+    a200 = build_template(name="A200", eid=0x05001000, model="ms-200d+")
+    b200 = build_template(name="B200", eid=0x01001000, model="ms-200d+")
+    print("\nMS-200D+ target, group names and @122 tags")
+    for label, good in (
+            ("an MS-200D+ template says target 0x0100, TOOL for group 6, "
+             "and carries 3d258e @122",
+             int.from_bytes(t200[12:16], "little") == 0x0100
+             and zoomzt2.ZD2.parse(t200).groupname == "TOOL"
+             and t200[122:125] == bytes.fromhex("3d258e")),
+            ("it round-trips byte-exact and its CRC validates",
+             zoomzt2.ZD2.build(zoomzt2.ZD2.parse(t200)) == t200
+             and int.from_bytes(t200[8:12], "little") == crc32_zd2(t200)),
+            ("group 3 is DISTORTION with ae0158, group 5 PREAMP with "
+             "f80040, group 1 BOOSTER with 00 00 00",
+             zoomzt2.ZD2.parse(d200).groupname == "DISTORTION"
+             and d200[122:125] == bytes.fromhex("ae0158")
+             and zoomzt2.ZD2.parse(a200).groupname == "PREAMP"
+             and a200[122:125] == bytes.fromhex("f80040")
+             and zoomzt2.ZD2.parse(b200).groupname == "BOOSTER"
+             and b200[122:125] == bytes(3)),
+            ("a group the MS-200D+ lacks is refused (7, and 29, the engine "
+             "files' group)",
+             refused(lambda: build_template(name="S", eid=0x07001000,
+                                            model="ms-200d+"))
+             and refused(lambda: build_template(name="S", eid=0x1D001000,
+                                                model="ms-200d+"))),
+            ("it passes the model-free check (bit 0x0100, no 0x0080) and "
+             "its own model's",
+             not env_refused(t200, None) and not env_refused(t200, "ms-200d+")
+             and not env_refused(d200, "ms-200d+")
+             and not env_refused(a200, "ms-200d+")),
+            ("an MS-200D+ file is refused as an MS-70CDR+ or MS-80IR+ "
+             "build, and a guitar or MS-80IR+ file as an MS-200D+ build",
+             env_refused(t200, "ms-70cdr+") and env_refused(t200, "ms-80ir+")
+             and env_refused(tdef, "ms-200d+")
+             and env_refused(t80, "ms-200d+")),
+            ("an MS-200D+ file whose @122 tag was zeroed is refused by the "
+             "model check (checksum valid)",
+             env_refused(retag(t200, bytes(3)), "ms-200d+")
+             and not env_refused(retag(t200, bytes(3)), None)),
+            ("a manifest target without bit 0x0100 is refused for the "
+             "MS-200D+; 0x0100 itself is taken",
+             refused(lambda: model_target("ms-200d+", 0x0090))
+             and model_target("ms-200d+", 0x0100) == 0x0100)):
         print(f"      {'PASS' if good else 'FAIL'}: {label}")
         ok &= good
 

@@ -35,15 +35,21 @@ import struct
 # reads it with this as the fallback.
 DESCRIPTOR_W10 = 0
 
-# _Coe ROM coefficient-defaults size. 16 words for the 12-param maximum:
-# the 12 free slots [3,5,6,7,8,9,10,11,2,12,13,14] plus the reserved
-# [0]/[1]/[4] and the never-assigned [15] round up to 16. Stock-precedented
-# on both axes: coeff tables far bigger than 48 B are normal (stock delays
-# and reverbs copy 120..624 B), and slots >= 12 are plain effect-owned
-# words. The live coeff-table grant looks fixed at >= 624 B for every effect
-# (no size declaration exists in any blob), so a 64-B copy is comfortably
-# inside every observed bound.
-COE_WORDS = 16
+# _Coe ROM coefficient-defaults size: AT LEAST 16 words. The table covers
+# coefficient slots 0..15 always, and grows only when an effect uses a slot
+# above 15: zd2_make_effect.py's load_manifest() sets COE_WORDS and
+# COE_BYTES for each build to the highest slot in use plus one, rounded up
+# to a multiple of 4, never below COE_WORDS_MIN. Every template and every
+# check reads these two names when it runs, so they all follow. An effect
+# whose slots all fit in 16 words keeps the 64-byte table and the same init
+# copy, so its blob is byte-identical to what it built before.
+# Stock-precedented on both axes: coeff tables far bigger than 64 B are
+# normal (stock delays and reverbs copy 120..624 B), and slots >= 12 are
+# plain effect-owned words. The live coeff-table grant looks fixed at
+# >= 624 B for every effect (no size declaration exists in any blob), so the
+# 96 B that slot 20 needs is well inside every observed bound.
+COE_WORDS_MIN = 16
+COE_WORDS = COE_WORDS_MIN
 COE_BYTES = COE_WORDS * 4
 
 # Init-written state guard: _init stores this magic at state byte offset ==
@@ -138,6 +144,11 @@ def gen_text_functions(m: dict) -> str:
                   f"           STW.D1T1      A2,*+A4[2]"
                   f"        ; +8 footswitch config (MultiFswTbl)\n")
 
+    # MVK on the .L unit holds only -16..15, so an entry count of 16 or more
+    # (14 knobs or more) uses the .S form; below that the .L form stays, and
+    # the blob of an effect with fewer knobs is unchanged.
+    mvk_unit = "MVK.L1" if n_entries <= 15 else "MVK.S1"
+
     dll = f"""
 ; --- Dll_{s}: loader entry (e_entry). Contract (docs/zd2-abi.md "Entry
 ; points"): A4 -> caller struct; store entry count (byte) at +0, param/
@@ -145,7 +156,7 @@ def gen_text_functions(m: dict) -> str:
 \t.def Dll_{s}
 \t.align 32
 Dll_{s}:
-           MVK.L1        {n_entries},A0    ; {n_entries} param-table entries
+           {mvk_unit}        {n_entries},A0    ; {n_entries} param-table entries
            MVKL.S2       {s},B0
            MVKH.S2       {s},B0            ; B0 = &{s} (the table)
            MVKL.S1       effectTypeImageInfo,A1
