@@ -34,8 +34,8 @@ What the cleanroom path does:
      edit handler per knob (get-param -> scale by 1/max -> coeff[slot]), the
      coefficient table seeded with the manifest defaults, and the init state
      memset sized to the manifest (up to 192 bytes).
-  3. Synthesizes a from-scratch container template (tools/zd2_from_scratch.py)
-     and assembles, links and packs via tools/build_zd2_from_asm.sh.
+  3. Synthesizes a from-scratch container template (tools/zd2_from_scratch.py),
+     assembles with asm6x, links with lnk6x, and packs/validates the container.
   4. Verifies: the loader accepts only ABS32/ABS_L16/ABS_H16 relocations, the
      parameter table matches the manifest, the compiled .audio passes the
      safe-DSP checks, the container CRC is valid and the file round-trips.
@@ -73,15 +73,15 @@ from typing import Optional
 ROOT = Path(__file__).resolve().parent.parent
 # TI C6000 install root: the ZOOM_TI_CGT env var overrides it; else the
 # newest install in the platform's standard location (tools/ti_cgt_root.py:
-# /Applications/ti, /opt/ti or $HOME/ti, C:/programs or C:/ti). The root
-# found is handed to build_zd2_from_asm.sh as its --ti-cgt= argument.
+# /Applications/ti, /opt/ti or $HOME/ti, C:/programs or C:/ti).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ti_cgt_root import ti_cgt_root  # noqa: E402
 TI = ti_cgt_root() / "bin"
 # venv interpreter differs by OS: Scripts/python.exe on Windows, bin/python3
-# elsewhere.
-PY = ROOT / (".venv/Scripts/python.exe" if os.name == "nt"
-             else ".venv/bin/python3")
+# elsewhere. Fall back to the active interpreter if .venv is absent.
+_VENV_PY = ROOT / (".venv/Scripts/python.exe" if os.name == "nt"
+                   else ".venv/bin/python3")
+PY = _VENV_PY if _VENV_PY.exists() else Path(sys.executable)
 
 sys.path.insert(0, str(ROOT / "zoom-zt2"))
 
@@ -332,23 +332,6 @@ def run(cmd, **kw):
     subprocess.run([str(c) for c in cmd], check=True, **kw)
 
 
-def _bash():
-    """Resolve a POSIX bash for build_zd2_from_asm.sh. On Windows prefer Git
-    Bash (NOT the WSL `bash.exe` on PATH, which runs a Linux userland that
-    can't see the Windows-side venv/toolchain paths); override with ZOOM_BASH.
-    On macOS/Linux this is just `bash`."""
-    if os.name == "nt":
-        override = os.environ.get("ZOOM_BASH")
-        if override:
-            return override
-        for cand in (r"C:\Program Files\Git\bin\bash.exe",
-                     r"C:\Program Files\Git\usr\bin\bash.exe"):
-            if Path(cand).exists():
-                return cand
-    return "bash"
-
-
-
 # --------------------------------------------------------------------------
 # manifest
 # --------------------------------------------------------------------------
@@ -528,7 +511,7 @@ STOCK_NAME_INDEX = {stock_name_key(n): n for n in STOCK_EFFECT_NAMES}
 def load_manifest(path: Path, data: Optional[dict] = None) -> dict:
     """The checked manifest. `data` is the manifest already read (one
     model's manifest from expand_models); without it, `path` is read."""
-    m = json.loads(path.read_text()) if data is None else data
+    m = json.loads(path.read_text(encoding="utf-8-sig")) if data is None else data
     problems = []
 
     def need(key, typ):
@@ -2418,7 +2401,7 @@ def main() -> None:
         ap.error("give a manifest.json")
 
     mpath = args.manifest.resolve()
-    raw = json.loads(mpath.read_text())
+    raw = json.loads(mpath.read_text(encoding="utf-8-sig"))
     try:
         expanded = expand_models(raw)
     except ValueError as e:
@@ -2515,21 +2498,35 @@ def build_effect(m: dict, mpath: Path, builddir: Path) -> None:
         name=m["name"], eid=int(m["id"], 16),
         version=m.get("version", "1.00"), model=m["model"],
         target=m.get("target"), group=m.get("group")))
-    # --no-strip here: the verify stages want symbol-rich intermediates;
-    # the SHIPPED container is stripped once, in finalize_container
-    # (manifest "strip", default true).
-    script = ROOT / "tools" / "build_zd2_from_asm.sh"
-    bash_args = [script, fname, entry, soname, template, builddir,
-                 builddir / "kernel_c.obj", "--no-strip"]
-    if os.name == "nt":
-        # Git Bash needs forward-slash (C:/...) paths, not Windows backslashes.
-        bash_args = [a.as_posix() if isinstance(a, Path) else a
-                     for a in bash_args]
-    # The TI root this builder found, so the script links with the same TI
-    # tools the builder compiled with (the script itself only knows
-    # ZOOM_TI_CGT and the macOS default, not the probe).
-    bash_args.append("--ti-cgt=" + TI.parent.as_posix())
-    run([_bash(), *bash_args])
+    # Assemble, link, pack, and validate directly (same steps as
+    # tools/build_zd2_from_asm.sh --no-strip; the shipped container is stripped
+    # once in finalize_container when manifest "strip" is true).
+    print("== assemble ==")
+    run([TI / "asm6x", "--silicon_version=6740", "--abi=eabi",
+         f"{fname}.asm"], cwd=builddir)
+    print("== link (dynamic shared object) ==")
+    run([TI / "lnk6x",
+         "--dynamic=lib",
+         f"--entry_point={entry}",
+         f"--soname={soname}",
+         "--stack_size=0", "--heap_size=0",
+         "--forced_static_binding=on",
+         "--retain=Fx_*", "--retain=_Fx_*",
+         "--retain=__pop_rts", "--retain=__push_rts",
+         "--retain=__call_stub",
+         f"--retain={entry}",
+         f"--output_file={builddir / f'{fname}.out'}",
+         builddir / "ZD2.cmd",
+         builddir / f"{fname}.obj",
+         builddir / "kernel_c.obj"])
+    print(f"== pack into ZD2 container ({template}) ==")
+    rebuilt = builddir / f"{fname}_rebuilt.ZD2"
+    run([PY, ROOT / "zoom-zt2" / "decode_effect.py",
+         "--donor", builddir / f"{fname}.out", "--donor-elf",
+         "-o", rebuilt, template])
+    print("== validate CRC + round-trip ==")
+    run([PY, ROOT / "zoom-zt2" / "decode_effect.py", "-s", "-V", rebuilt])
+    run([PY, ROOT / "tools" / "zd2_roundtrip.py", rebuilt])
 
     print("== 5. verify ==")
     verify_cleanroom(m, builddir, report)
