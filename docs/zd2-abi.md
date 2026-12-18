@@ -284,18 +284,72 @@ write a handler by hand.
 | Offset | Service | What it does |
 |---|---|---|
 | ctx+12 (word 3) | ramp(dest, target, rate) | Register a host-driven fade ramp on one float. The on/off handler uses it at rate 705.6 for the bypass crossfade. Confirmed on hardware. |
-| ctx+16 (word 4) | smooth(dest, target, rate) | Host-side parameter smoothing, the stock VOL/Bal glide. Confirmed on hardware, with the caveat below. |
+| ctx+16 (word 4) | smooth(dest, target, rate) | Host-side float32 parameter smoothing, the stock VOL/Bal glide. Confirmed on hardware; see per-sample playback below. |
+| ctx+20 (word 5) | ramp_i32(dest, target, rate) | Q31 fixed-point equivalent of `ramp` (e.g. rate `705`), used by stock LFO/modulation edit handlers. |
+| ctx+24 (word 6) | smooth_i32(dest, target, rate) | Q31 fixed-point equivalent of `smooth` (e.g. rate `0x003deb7d`), used by LFO/modulation edit handlers. Confirmed on hardware (MS-70CDR+ 1.20). |
+| ctx+28 (word 7) | float **ramp_dst | Per-sample float32 ramp target pointer (`*ctx[7]` points to the ramping `coeff[slot]`, or a harmless sink word when idle). Paired with `ctx[8]`; read by 138 of 149 stock effects. |
+| ctx+32 (word 8) | float *ramp_buf | 16-word (`64 B`) per-sample float32 ramp values for the current block (reads zeros when no ramp is active; adjacent live firmware state begins at `+64`, never write past `+64`). |
+| ctx+36 (word 9) | int32_t **lfo_ramp_dst | Per-sample Q31 fixed-point ramp target pointer (`*ctx[9]`), driven by `ctx[5]`/`ctx[6]`. Paired with `ctx[10]`; read by 39 of 149 stock effects. Confirmed on hardware (MS-70CDR+ 1.20). |
+| ctx+40 (word 10) | int32_t *lfo_ramp_buf | 16-word (`64 B`) per-sample Q31 ramp values for the current block, streamed inside the 16-sample LFO loop of modulation effects (`AUTOPN_C`, `CHORUS_C`, `PHASER_C`, `STONEPHA`, `DUOTREM`, etc.). Confirmed on hardware (MS-70CDR+ 1.20). |
+| ctx+136 (word 34) | note_to_ms(note_idx, max_ms) | Return the integer duration in ms for a note division at the pedal's global BPM, clamped to max_ms (e.g. note_idx = 6 is a 1/4 note). Confirmed on hardware (MS-70CDR+ 1.20). |
 | ctx+160 (word 40) | get_param(obj, index) | Return the current UI value of parameter-table entry index. First argument is instance[0]. Confirmed on hardware. |
 | ctx+172 (word 43) | memcpy(dst, src, nbytes) | init uses it to copy the effect's ROM coefficient defaults into the live table. Confirmed on hardware. |
 | ctx+176 (word 44) | memset(dst, val, nbytes) | init uses it to zero the per-instance state area. Confirmed on hardware. |
 
-The smoothing caveat: the ctx+16 smooth service is how stock effects glide their
-VOL and Bal knobs without zippering. When a DIY kernel consumes its output,
-though, a fast knob twist zipper-clicks, and how stock stays click-free through
-the same service is still open. So the approach that works, and the one the gain
-effect uses, is to keep the stock_vol curve on the parameter and smooth the value
-with a one-pole filter inside the kernel, per sample. That is click-free and does
-not lean on the service at all.
+How host smoothing stays click-free (and why DIY kernels usually skip it): the
+host pre-computes 16 per-sample ramp values into `ctx[8][0..15]` (float32, for
+`ctx[3]`/`ctx[4]`) and `ctx[10][0..15]` (Q31, for `ctx[5]`/`ctx[6]`), and points
+`*ctx[7]` / `*ctx[9]` at the ramping `coeff[slot]` (or a dummy sink when idle).
+Stock audio loops explicitly stream `**(float **)ctx[7] = ((float *)ctx[8])[i]`
+(and `**(int32_t **)ctx[9] = ((int32_t *)ctx[10])[i]` in LFO loops) on every
+sample `i = 0..15` before reading `coeff[...]`. Without that per-sample store,
+`coeff[slot]` only updates at block rate (`2756 Hz`), which zipper-clicks on
+fast knob twists. For DIY kernels, keeping `stock_vol` on the parameter and
+smoothing with a one-pole filter inside the kernel is simpler, self-contained,
+and does not depend on host ramp slots at all.
+
+For C usage examples, preconditions, failure-mode guards, and causal chains for
+both hardware-validated services (`ctx[3..10]`, `ctx[34]`, `ctx[40]`, `ctx[43..44]`)
+and the statically mapped services below, see
+[host-services-examples.md](host-services-examples.md).
+
+### Statically mapped host services (NOT hardware-validated)
+
+> **Verification status:** Static analysis of the MS-70CDR+ stock effect corpus
+> only (firmware 1.20). **None of the entries below have been independently
+> hardware-validated in a cleanroom DIY build.** Treat every entry as
+> unverified: check for `NULL` before calling, validate/clamp all outputs, call
+> only from the listed handler context (never from the 16-sample audio loop
+> unless explicitly noted), and follow [../SAFETY.md](../SAFETY.md) (Autosave
+> OFF, unsaved scratch patch only) when testing any of them on hardware.
+
+| Offset | Service (inferred name & signature) | Calling context | Observed role & causal relationship | Verification |
+|---|---|---|---|---|
+| ctx+8 (word 2) | `float *out_bus` (AUX) | Audio fn (`Fx_*`) | Host-zeroed-per-block 2×16-sample stereo bus (64 B stride) that rides untouched past normal effects; used by `LINESEL` for thru-path accumulation and by `WfSplit`/`WfSwap`/`WfMerge` as the parallel AUX carrier. See [chain-routing.md](chain-routing.md). | Confirmed on hardware (`WfSplit`/`WfSwap`/`WfMerge`) |
+| ctx+44 (word 11) | `copy_coeffs(float *dst, const float *src, int nbytes)` | Edit / init | Copies a computed coefficient block (typically 20 B = 5 biquad floats) from a stack scratch buffer into `instance[1]` immediately after `ctx+140` or `ctx+244`. Likely atomic/ISR-safe against torn biquad reads. | Static analysis (19 stock effects) |
+| ctx+52 (word 13) | `schedule_timer_a(void (*cb)(...), int delay_ms, void *param_obj)` | `*_onf` / edit | Registers a one-shot delayed callback (channel 0 of 8 per-slot timer channels, `ctx+52..80`) firing after `delay_ms` with `instance[0]`. Dispatched on the timer-callback SYS/BIOS Task (2 KB stack, holding the parameter-edit mutex), **not** the audio Swi. | Static analysis (22 stock effects + FW 1.20) |
+| ctx+56 (word 14) | `schedule_timer_b(void (*cb)(...), int delay_ms, void *param_obj)` | `*_onf` | Channel 1 of the 8-channel per-slot timer block (`ctx+52..80`) with the same `(cb, delay_ms, instance[0])` signature and Task-level timer dispatch, paired after `ctx+52` in multi-stage reverb bypass handlers. | Static analysis (7 stock effects + FW 1.20) |
+| ctx+84 (word 21) | `clear_effect_buffers(void **instance, void **ctx)` | `*_onf` (OFF branch) | Called at the end of the OFF (no-trails) bypass branch of reverbs/delays after zeroing feedback coefficients and ramping wet gain to `0.0f`; clears/resets delay/tail state. | Static analysis (16 stock effects) |
+| ctx+88 (word 22) | `int is_slot_muted(void *param_obj)` | Edit / init | Takes `instance[0]`; paired immediately after `ctx+156()` in reverb pre-delay handlers to decide whether to run a click-suppression mute ramp around tap-offset changes. | Static analysis (8 stock effects) |
+| ctx+120 (word 30) | `float map_curve_f(float max, float min, int steps, int curve, int idx)` | Edit / init | Maps a discrete step `idx` across `steps` between `min` and `max` to float32; output is fed directly into `ctx[4]` (`smooth`) or stored in `instance[1]`. | Static analysis (16 stock effects) |
+| ctx+124 (word 31) | `int32_t map_curve_i32(int32_t max, int32_t min, int steps, int curve, int idx)` | Edit / init | Q31 fixed-point counterpart of `ctx+120` for modulation/LFO rate and depth parameters. | Static analysis (7 stock effects) |
+| ctx+128 (word 32) | `int32_t lfo_note_to_inc(uint8_t note_idx)` | Edit (`lfo_sync`) | Converts a tempo-sync note division index into a Q31 LFO phase increment at the global BPM. | Static analysis (2 stock effects) |
+| ctx+132 (word 33) | `int note_to_ms_alt(uint8_t note_idx, int max_ms)` | Edit / helper | Alternate BPM-sync note-to-ms conversion with the same `(note_idx, max_ms)` signature as `ctx+136`; observed feeding `ctx+52` (`schedule_timer_a`) in delay tap-unmute logic. | Static analysis (`SLAPBACK`) |
+| ctx+140 (word 35) | `calc_biquad_a(float *out5, float freq_hz, float gain, int flags, float q, int type)` | Edit / init | Designs 5 biquad coefficients into `out5` (on stack), immediately followed by `ctx+44` (`copy_coeffs`) to commit 20 B into `instance[1]`. | Static analysis (5 stock effects) |
+| ctx+144 (word 36) | `float db_to_lin(float db)` | Edit / init | Converts decibels to linear amplitude (`10^(db/20)`), feeding `coeff[slot]` or `ctx[3]` (`ramp`). | Static analysis (`SLICER_C`, `Spring63`) |
+| ctx+156 (word 39) | `uint32_t get_host_flags(void)` | Edit / init | Zero-argument host status bitmask. Non-zero suppresses click-mute ramps during init/patch load (paired with `ctx+88`); bit 2 (`& 4`) is tested in tremolo LFO-sync branching. | Static analysis (5 stock effects) |
+| ctx+192 (word 48) | `float divf(float a, float b)` | Edit / init | Software IEEE-754 float32 division (`a / b`), avoiding linking a local division helper in edit handlers. | Static analysis (5 stock effects) |
+| ctx+220 (word 55) | `float powf(float base, float exp)` | Edit / init | Software float32 power function (`base^exp`) for non-linear knob/frequency taper curves. | Static analysis (3 stock effects) |
+| ctx+240 (word 60) | `float int_to_float(int32_t x)` | Edit / init | Signed `int32_t` → `float32` conversion, typically applied to raw `ctx+160` (`get_param`) clicks before `ctx+192` (`divf`) or `ctx+144` (`db_to_lin`). | Static analysis (6 stock effects) |
+| ctx+244 (word 61) | `calc_biquad_b(float *out5, float freq_hz, float gain, int flags, float q, int type, ...)` | Edit / init | Second host filter-coefficient designer writing 5 floats to `out5`, followed immediately by `ctx+44` (`copy_coeffs`) to commit 20 B into `instance[1]`. | Static analysis (2 stock effects) |
+
+> **Scope note (UI/LCD & full `ctx` audit — FW 1.20):** Static inspection of
+> the MS-70CDR+ firmware `1.20` `ctx` initializer confirms all 63 populated
+> entries (`ctx[0..62]`) are audio buses, ramp buffers/helpers, DSP/math/filter/
+> trails/BPM services, or ROM lookup tables. **No `ctx` slot writes back to the
+> UI, mutates parameters (`set_param`), or accesses the LCD framebuffer**, and
+> neither `ctx` nor `instance[0..3]` carries any pointer chain to the UI/LCD
+> subsystem.
 
 ## Bypass
 
@@ -370,6 +424,3 @@ install and audition it with the safe wrapper described in
 * Writable data sections (.fardata, .far) are accepted by the loader, but the
   per-instance semantics are unknown; two chain instances of one effect might
   share them. Until that is settled, keep mutable state in instance[2].
-* How stock effects consume the ctx+16 smoothing service without zippering on
-  fast knob twists. The kernel one-pole sidesteps it, so this is knowledge
-  worth having rather than a blocker.

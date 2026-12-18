@@ -37,8 +37,8 @@ call, channel A (left) at word offsets 0..15, channel B (right) at
 | ctx[0] | GTRIN, the pedal-input bus (the routing sections below call it Sidechain), exactly 16 words (mono only). Confirmed on hardware: at normal playing levels the firmware feeds this bus with one channel's content at unity gain, not a sum of both. With identical content on both jacks that looks like a sum, which is why early probing called it one; feeding genuinely different content per channel shows the truth, one channel arrives at full level and the other is silent. Which channel wins looks content-driven rather than jack-driven (the exact selection rule is not decoded). Above roughly -4 dBFS per channel the behavior breaks down into audible distortion and the two channels start blending, so treat anything near full scale as out of spec for this bus. No per-channel clean input exists anywhere on this pedal. The lower half is writable and propagates downstream within the block (mono only; the host refills it from the ADC every block). The upper half is the fatal region above. |
 | ctx[1] | The effect bus (the routing sections below call it Main): the serial chain signal, processed in place by each effect, true stereo. |
 | ctx[2] | The out bus (below: AUX): a real, shared, host-zeroed-per-block stereo bus that any effect can read and write. Writes persist to downstream effects within the block (execution is upstream-first). Exactly one stock effect touches it: the line selector, which ADDS `(1-K0)*K4*OutLvl*signal` into it every block. |
-| ctx[7] | A one-word per-sample shuttle stock effects copy the current sample into (host metering, presumably). Skipping it is hardware-proven harmless. |
-| ctx[8] | Holds no audio on this pedal (reads as zeros; older G-series decodes calling it the input buffer do not transfer). The region above it is the fatal firmware state. Never use. |
+| ctx[7] | `float **ramp_dst`: per-sample float32 host ramp target pointer (paired with `ctx[8]`; see [zd2-abi.md](zd2-abi.md#host-services)). Skipping it is hardware-proven harmless when using kernel smoothing. |
+| ctx[8] | `float *ramp_buf`: 64-byte (`float[16]`) per-sample host ramp playback buffer (reads zeros when no ramp is active; see [zd2-abi.md](zd2-abi.md#host-services)). Adjacent live firmware state begins at `+64`; never write past `+64`. |
 
 ## The routing effects (recipes)
 
@@ -233,9 +233,7 @@ transfer to the MS+ pedals, both hardware-falsified here:
 
 ## Needs investigating
 
-* What the static 2756 Hz firmware structure above ctx[0]/ctx[8]
-  actually is, and which component dies when it's overwritten.
-  Forensics only, never write there again.
-* ctx[9]/ctx[10] semantics (read by several stock delays; ignorable,
-  see [zd2-abi.md](zd2-abi.md)).
+* What live firmware state sits above `ctx[0]` and past `+64` bytes of `ctx[8]`,
+  and which component dies when it is overwritten. Forensics only; do not write
+  there.
 * Who writes the host-owned master-scale coefficient (coeff[4]).
