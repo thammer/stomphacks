@@ -75,6 +75,10 @@ slot 2 on `105/149`, and slot 3 on `0/149`. Their purpose is unknown (they do
 not map 1-to-1 to MS Plus pedal models or browser groups). The MS-70CDR+
 (firmware `1.20`) loads and runs effects with all 73 bytes set to zero.
 
+On the stock files of the other four MS Plus models (483 files), this layout
+holds on all but five: `HIGH_EQ` and `LOW_EQ` on the MS-50G+, and `STGTGE1U`,
+`STGTGE7` and `STPARAEQ` on the MS-80IR+.
+
 ### The 16-byte trailer
 
 The final 16 bytes of a `.ZD2` file are outside the CRC32 range. They are
@@ -88,6 +92,8 @@ slice of unseeded MSVC `rand() & 0xFF` (for example, offsets `0`, `16`, `80`,
 state = (state * 214013 + 2531011) & 0xFFFFFFFF   # starts at state = 1
 byte  = (state >> 16) & 0xFF
 ```
+
+The trailer holds on the stock files of the other four MS Plus models as well (483 files).
 
 Cleanroom builds write 16 zero bytes here.
 
