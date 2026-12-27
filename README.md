@@ -27,8 +27,8 @@ more checks in the installer before it writes anything to a pedal. The sixth
 let the tools handle an effect whose group byte differs from the top byte of
 its id. The seventh documented the instance[3] buffer, the large memory
 block every effect gets for delay lines, reverbs and other large data. This
-release adds the MS-200D+ as a build target, takes up to 16 knobs and 28 KB
-of code per effect, and has a new guide to sharing an effect.
+release adds the MS-200D+ as a build target, takes up to 16 knobs and 48,512
+bytes of linked code for text-only effects, and has a new guide to sharing an effect.
 
 The effect is `effects/gain/`: a level trim with a single knob (80 on the knob is
 unity gain, 100 is +3.5 dB, on the same curve as a stock Zoom VOL knob). It is
@@ -77,10 +77,9 @@ New in this release:
   value. Tested with a 16-knob effect on an MS-70CDR+ (firmware 1.20). See
   the manifest section of [docs/building-effects.md](docs/building-effects.md).
 * **Bigger kernels again.** An effect built with `"kernel_section": "text"`
-  may have 28 KB of code for its kernel, up from 24 KB, plus the build's own
-  code for the knobs. All of it still ends below the .audio section at
-  0x7800 (30,720 bytes). Tested with 29,632 bytes of code in all, on an
-  MS-70CDR+ (firmware 1.20). See the `kernel_section` row in
+  can use up to 48,512 bytes of linked code, including generated handlers.
+  This layout removes the separate `AUDIO` memory region. The default
+  layout keeps `.audio` at `0x7800`. See the `kernel_section` row in
   [docs/building-effects.md](docs/building-effects.md).
 * **[docs/sharing-effects.md](docs/sharing-effects.md)**: what to settle
   before the first release of an effect, how to test it, and a short list

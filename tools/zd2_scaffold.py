@@ -76,21 +76,20 @@ PIC_W, PIC_H = 24, 30
 IMAGEINFO_TAIL_WORDS = 73
 PIC_BYTES = 92
 
-ZD2_CMD = """\
-/* Clean-room linker command file, written from the memory
-   map in docs/zd2-abi.md: code at 0, .audio at 0x7800 (stock convention,
-   max seen 1472 B), data at 0x80000000. */
+TEXT_CODE_BYTES = 48512  # Entire linked .text, including scaffold and handlers
+
+_LINKER_CMD = """\
+/* Clean-room linker command file. See docs/zd2-abi.md. */
 MEMORY
 {
-    CODE   o = 0x00000000  l = 0x00007800
-    AUDIO  o = 0x00007800  l = 0x00002000
+%s
     DATA   o = 0x80000000  l = 0x10000000
 }
 
 SECTIONS
 {
     .text     > CODE
-    .audio    > AUDIO
+    .audio    > %s
     .const    > DATA
     .data     > DATA
     .switch   > DATA
@@ -98,6 +97,12 @@ SECTIONS
     .fardata  > DATA
 }
 """
+
+ZD2_CMD = _LINKER_CMD % ("""    CODE   o = 0x00000000  l = 0x00007800
+    AUDIO  o = 0x00007800  l = 0x00002000""", "AUDIO")
+
+# Text-only kernels keep the empty .audio section without reserving space for it.
+ZD2_TEXT_CMD = _LINKER_CMD % (f"    CODE   o = 0x00000000  l = 0x{TEXT_CODE_BYTES:08x}", "CODE")
 
 
 def pack_name_words(name: str) -> tuple[int, int, int]:
