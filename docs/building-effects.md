@@ -296,7 +296,7 @@ The less common keys:
 | Key | What it does |
 |---|---|
 | values: ["A", "B"] | (on a param) Makes the knob a selector: the pedal renders these labels instead of an integer. 5 chars or less displays fully. The wfsplit/wfswap/wfmerge manifests show it in use. |
-| kernel_section: "text" | Put the kernel in .text instead of the 1472-byte .audio section. For big kernels. Stock-precedented: the big stock reverbs run entirely from .text. Budget 28 KB for your kernel, plus the build's own code: 768 bytes, 128 per knob and 96 per knob with a curve. The code never reaches the .audio section at 0x7800 (30,720 bytes): the build refuses a larger .text, whatever the knob count. |
+| kernel_section: "text" | Place the kernel in `.text` and leave `.audio` empty. The entire linked `.text` section, including the scaffold and handlers, can occupy up to 48,512 bytes. The default layout keeps the 1472-byte `.audio` limit at 0x7800. |
 | allow_stack: true | Let the kernel use the stack and callee-saved registers. Stock-precedented. Calls are still banned, and this needs opt_for_space: null, because any -ms level makes the compiler CALL a save helper. |
 | opt_for_space: 3 | The default. Plain -O2 (null) unrolls hard, and a kernel can quintuple in size and blow the .audio budget. |
 | init_edit_calls: true | The default. Keep it. Init calls every edit handler, which is how your knob values survive the init re-run the firmware does on EVERY chain edit. Without it, knobs silently revert to defaults whenever the user edits the chain. |

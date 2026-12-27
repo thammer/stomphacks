@@ -1448,8 +1448,12 @@ def selftest() -> int:
     check("an empty models list: refused",
           refused(dict(gain, models=[]), "must be a list"))
 
-    # --- more than 10 knobs: the MVK form, the _Coe size, the 8-bit check
     import zd2_scaffold as cr
+    check("linked .text fits at 48,512 bytes and fails one byte over",
+          text_fits(0, 48512, cr.TEXT_CODE_BYTES)
+          and not text_fits(0, 48513, cr.TEXT_CODE_BYTES))
+
+    # --- more than 10 knobs: the MVK form, the _Coe size, the 8-bit check
     saved = (cr.COE_WORDS, cr.COE_BYTES)
 
     def knobs(n, big=()):
@@ -1854,6 +1858,10 @@ def norm(lines) -> list:
     return out
 
 
+def text_fits(address: int, size: int, limit: int) -> bool:
+    return address == 0 and size <= limit
+
+
 def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
     """Verifier for 'scaffold': 'cleanroom' builds: the whole
     blob is generated, so instead of diffing against a baseline it checks
@@ -1882,7 +1890,7 @@ def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
         # the linker may order the kernel before the scaffold; a non-zero
         # e_entry is stock-normal (DELAY_C's is 0xc6c) and the e_entry
         # assert above already pins the Dll symbol
-        assert 0 <= kaddr < AUDIO_ADDR, \
+        assert 0 <= kaddr < built.get_section_by_name(".text")["sh_size"], \
             f"text-placed kernel at {kaddr:#x}, expected inside .text"
     report.append(f"entry: e_entry = Dll_{s} @ {symtab[f'Dll_{s}']:#x}; "
                   f"audio fn Fx_SFX_{s} @ {kaddr:#x}"
@@ -1921,11 +1929,9 @@ def verify_cleanroom(m: dict, builddir: Path, report: list) -> None:
                 and not l.strip().endswith(":"))
         text_cap += 4 * n + 256
     if m["kernel_section"] == "text":
-        text_cap += 28672                     # big-kernel budget; .audio stays
-        text_cap = min(text_cap, AUDIO_ADDR)  # at 0x7800 (30,720 B) and .text
-                                              # never reaches it (the linker's
-                                              # CODE region ends there too)
-    assert text["sh_addr"] == 0 and text["sh_size"] <= text_cap, \
+        assert ".audio" not in alloc, "unexpected .audio in text-only layout"
+        text_cap = cr.TEXT_CODE_BYTES  # includes the scaffold budget above
+    assert text_fits(text["sh_addr"], text["sh_size"], text_cap), \
         f".text at {text['sh_addr']:#x}, {text['sh_size']} B (cap {text_cap})"
     report.append(f"sections: {sorted(alloc)}; .text {text['sh_size']} B")
 
@@ -2465,7 +2471,8 @@ def build_effect(m: dict, mpath: Path, builddir: Path) -> None:
 
     print("== 1. clean-room scaffold ==")
     import zd2_scaffold
-    (builddir / "ZD2.cmd").write_text(zd2_scaffold.ZD2_CMD)
+    cmd = zd2_scaffold.ZD2_TEXT_CMD if m["kernel_section"] == "text" else zd2_scaffold.ZD2_CMD
+    (builddir / "ZD2.cmd").write_text(cmd)
 
     print("== 2. generate sh_params.h + compile the kernel ==")
     (builddir / "sh_params.h").write_text(gen_params_header(m))
